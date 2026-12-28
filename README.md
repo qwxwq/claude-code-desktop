@@ -1,0 +1,83 @@
+# Claude Code Desktop
+
+基于 **Electron + React + TypeScript** 打造的 Windows 桌面端 **Claude Code CLI** 图形界面客户端（适配 Anthropic 官方与 DeepSeek Anthropic 兼容接口），聚焦高可靠的任务执行、极速桌面截屏与本地办公文档读写导出体验。
+
+## 核心特性
+
+### 交互与效率
+- **极速区域框选截屏**：集成原生 `fastcap.exe` 与预热透明浮层，支持工具栏按钮、`/screenshot` 指令或全局快捷键 `Ctrl+Shift+A` 一键隐藏主窗口并拖拽框选截屏。
+- **排队发送与立即插队**：模型生成期间可继续输入排队；每条队列项自动冻结目录、模型与实际生效权限，支持撤回编辑、立即插队，以及任务失败或急停后的自动冻结保护。
+- **双档模型切换与 1M 上下文**：提供 `Flash`（极速 + 原生视觉识图）与 `Pro`（旗舰纯文本深度推理）两档显式切换，顶栏实时展示当前单轮上下文占用（384k 自动压缩线 / 1M 上限）。
+- **会话与检索增强**：空白会话自动去重与回收、跨会话全文检索、对话内 `Ctrl+F` 搜索、附件图片灯箱放大、Markdown / 数学公式（KaTeX）/ Mermaid 流程图渲染，以及单条回复零 Token 本地导出 Word / PDF。
+
+### 安全与隐私隔离
+- **工作区信任隔离**：未信任目录自动通过 `--setting-sources user` 隔离陌生仓库自带的 Hook 与 MCP，并由主进程按真实路径强制将全自动模式降级为 `acceptEdits`，杜绝跨目录越权与旧队列隐式升权。
+- **私密临时会话**：支持 `--no-session-persistence` 不落盘会话记录、独立临时截图目录、不写入全局最近目录、桌面通知隐藏正文，并在结束时全链路擦除临时图像。
+- **安全文件交互**：对正文识别到的脚本/可执行文件与快捷方式仅提供资源管理器定位，拦截直接执行与 UNC 路径访问。
+
+### 内置桌面工具集（MCP `desktop-toolkit`）
+- **文档读取 (`read_document`)**：支持 PDF（PyMuPDF + RapidOCR 自动离线 OCR 与分页降级）、Word（`.docx` 表格与回执）、Excel（按 `!ref` 物理行列坐标读取，保留原始高精度数值、隐藏格式与未缓存公式提示，支持超 60 列/250 行续读）、PPT（按 `presentation.xml` 真实播放顺序及独立 `.rels` 关联备注）与多编码文本。
+- **办公文档导出 (`export_pdf` / `export_docx` / `export_excel` / `export_pptx`)**：内核级独占落盘防并发覆盖，导出失败或缺失回执自动拦截后续队列推进。
+- **系统剪贴板与屏幕截取 (`read_clipboard` / `write_clipboard` / `capture_screen`)**：支持文本、文件路径与图片原生回传。
+
+### 数据与执行可靠性
+- **全局紧急停止**：支持托盘一键停止全部运行任务并冻结所有队列，急停覆盖普通队列、插队、重试和编辑重发全部路径。
+- **跨项目上下文防串台**：每轮消息永久记录执行目录（`executionCwd`），目录丢失拒绝启动，换目录后旧任务迟到事件不污染新项目，跨目录重试/编辑严格隔离上下文与历史摘要。
+- **原子持久化与崩溃恢复**：会话按文件拆分原子落盘 + 独立删除墓碑防复活，退出前收齐渲染端最新草稿并等待串行提交（磁盘满可重试或取消退出）；缓存清理核对全源引用并提供 7 天内部 `.trash` 回收区。
+
+## 环境要求
+
+- Windows 10 / 11 (x64)
+- Node.js >= 20
+- 本地已安装并可运行的 [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code)（在软件左下角「设置」中自动检测或指定路径）
+- （可选）Python 3 + `pymupdf` + `rapidocr-onnxruntime`（用于高精度 PDF 目录提取与扫描件离线 OCR）
+
+## 快速开始
+
+```bash
+# 安装依赖
+npm install
+
+# 开发模式运行
+npm run dev
+
+# 构建渲染进程与 Electron 主进程/MCP
+npm run build
+
+# 启动已构建的桌面端
+npm start
+```
+
+### 离线打包为 Windows 目录版 (`release/win-unpacked`)
+
+```bash
+npm run build
+npx electron-builder --win --dir --config.electronDist=node_modules/electron/dist --config.win.signAndEditExecutable=false
+```
+
+## 目录结构
+
+```text
+├── assets/                 # 图标资源与极速截屏工具 fastcap.exe
+├── electron/               # Electron 主进程、预加载、CLI 桥接、存储、MCP 服务与文档导出
+│   ├── main.ts             # 主窗口、托盘、全局快捷键与 IPC 调度
+│   ├── claudeBridge.ts     # Claude Code CLI 子进程管理与流式协议解析
+│   ├── mcpServer.ts        # 内置 desktop-toolkit MCP 服务器
+│   ├── docExport.ts        # Word / Excel / PPT / PDF 本地导出引擎
+│   ├── store.ts            # 会话原子持久化、删除墓碑与缓存清理
+│   └── snipper.ts          # 预热透明框选截屏实现
+├── src/                    # React + TypeScript 前端界面
+│   ├── App.tsx             # 会话、队列、工作区与主界面状态管理
+│   ├── components/         # 侧边栏、设置弹窗、Markdown/Mermaid、工具调用卡片等
+│   └── utils/              # 流式事件归约器 (streamReducer.ts)
+└── Launch Claude Code Desktop.vbs  # Windows 无黑框静默启动脚本
+```
+
+## 常用快捷键
+
+- `Ctrl + Shift + Space`：全局呼出 / 隐藏主窗口
+- `Ctrl + Shift + A`：全局区域框选截屏
+- `Ctrl + N`：新建会话
+- `Ctrl + F`：当前对话内搜索
+- `Ctrl + B`：折叠 / 展开侧边栏
+- `Ctrl + ,`：打开设置弹窗

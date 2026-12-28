@@ -1,0 +1,544 @@
+import React, { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  HardDrive,
+  Keyboard,
+  Plus,
+  RefreshCw,
+  Sliders,
+  Terminal,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type {
+  AppSettings,
+  ClaudeBinaryInfo,
+  CustomSlashCommand,
+  EffortLevel,
+  PermissionMode,
+  StorageStats,
+} from '../types';
+
+interface SettingsModalProps {
+  settings: AppSettings;
+  binary: ClaudeBinaryInfo;
+  extraReferencedPaths?: string[];
+  onSave: (settings: AppSettings) => Promise<void>;
+  onRedetect: (customPath?: string) => Promise<ClaudeBinaryInfo>;
+  onClose: () => void;
+}
+
+const PERMISSION_OPTIONS: { value: PermissionMode; label: string; desc: string }[] = [
+  {
+    value: 'bypassPermissions',
+    label: '全自动执行 (bypassPermissions)',
+    desc: '直接执行所有工具调用、脚本与文档导出（受 PreToolUse 安全护栏保护）',
+  },
+  {
+    value: 'acceptEdits',
+    label: '自动允许编辑 (acceptEdits)',
+    desc: '自动允许文件读写修改，适合日常项目代码开发',
+  },
+  {
+    value: 'plan',
+    label: '只读规划模式 (plan)',
+    desc: '仅阅读分析代码和制定方案，不修改任何磁盘文件',
+  },
+  {
+    value: '',
+    label: '跟随本机 CLI 默认配置',
+    desc: '不额外传递权限参数，完全遵循 ~/.claude/settings.json 默认设置',
+  },
+];
+
+const MODEL_OPTIONS: { value: string; label: string }[] = [
+  { value: '', label: 'Flash（默认 · DeepSeek-V4.1-Flash 原生识图）' },
+  { value: 'deepseek-v4-pro[1m]', label: 'Pro（DeepSeek-V4-Pro · 旗舰深度推理）' },
+];
+
+const EFFORT_OPTIONS: { value: EffortLevel; label: string }[] = [
+  { value: '', label: '默认（跟随本机 CLI 配置）' },
+  { value: 'low', label: '轻量快速 (low)' },
+  { value: 'medium', label: '均衡思考 (medium)' },
+  { value: 'high', label: '深度推理 (high)' },
+  { value: 'xhigh', label: '超深推演 (xhigh)' },
+  { value: 'max', label: '极限推演 (max)' },
+];
+
+function formatSize(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 KB';
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export const SettingsModal: React.FC<SettingsModalProps> = ({
+  settings,
+  binary,
+  extraReferencedPaths,
+  onSave,
+  onRedetect,
+  onClose,
+}) => {
+  const [tab, setTab] = useState<'general' | 'commands' | 'storage'>('general');
+  const [draft, setDraft] = useState<AppSettings>({
+    ...settings,
+    customSystemPrompt: settings.customSystemPrompt || '',
+    notifyOnComplete: settings.notifyOnComplete !== false,
+    minimizeToTray: settings.minimizeToTray !== false,
+    customSlashCommands: settings.customSlashCommands ? [...settings.customSlashCommands] : [],
+  });
+  const [binaryState, setBinaryState] = useState<ClaudeBinaryInfo>(binary);
+  const [checking, setChecking] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  // Custom Slash Command form state
+  const [newCmd, setNewCmd] = useState('');
+  const [newTitle, setNewTitle] = useState('');
+  const [newPrompt, setNewPrompt] = useState('');
+  const [newAutoSend, setNewAutoSend] = useState(false);
+
+  // Storage stats state
+  const [stats, setStats] = useState<StorageStats | null>(null);
+  const [cleaning, setCleaning] = useState(false);
+  const [cleanNotice, setCleanNotice] = useState('');
+
+  useEffect(() => {
+    if (tab === 'storage') {
+      void window.desktopAPI.getStorageStats().then(setStats);
+    }
+  }, [tab]);
+
+  const handleCheck = async () => {
+    setChecking(true);
+    try {
+      const info = await onRedetect(draft.claudePath);
+      setBinaryState(info);
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const handleAddCustomCmd = () => {
+    const rawCmd = newCmd.trim().replace(/^\/+/, '');
+    const title = newTitle.trim();
+    const prompt = newPrompt.trim();
+    if (!rawCmd || !prompt) return;
+    const cmdStr = `/${rawCmd}`;
+    const item: CustomSlashCommand = {
+      id: `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      cmd: cmdStr,
+      title: title || rawCmd,
+      desc: prompt.replace(/\s+/g, ' ').slice(0, 36) + (prompt.length > 36 ? '…' : ''),
+      prompt,
+      autoSend: newAutoSend,
+    };
+    const nextList = [
+      ...(draft.customSlashCommands || []).filter((c) => c.cmd.toLowerCase() !== cmdStr.toLowerCase()),
+      item,
+    ];
+    setDraft({ ...draft, customSlashCommands: nextList });
+    setNewCmd('');
+    setNewTitle('');
+    setNewPrompt('');
+    setNewAutoSend(false);
+  };
+
+  const handleDeleteCustomCmd = (id: string) => {
+    setDraft({
+      ...draft,
+      customSlashCommands: (draft.customSlashCommands || []).filter((c) => c.id !== id),
+    });
+  };
+
+  const handleCleanupCache = async () => {
+    setCleaning(true);
+    setCleanNotice('');
+    try {
+      const res = await window.desktopAPI.cleanupMediaCache(extraReferencedPaths);
+      setStats(res.stats);
+      if (res.blockedReason) {
+        setCleanNotice(`⚠️ ${res.blockedReason}`);
+      } else {
+        setCleanNotice(
+          res.removedFiles > 0
+            ? `已将 ${res.removedFiles} 个冗余文件移入内部回收区（共 ${formatSize(res.freedBytes)}，保留 7 天后自动彻底释放）`
+            : '当前没有可回收的孤立截图或临时缓存，非常干净。'
+        );
+      }
+    } finally {
+      setCleaning(false);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await onSave(draft);
+      onClose();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop">
+      <div className="modal-card modal-card-wide">
+        <div className="modal-header">
+          <h2>Agent 设置</h2>
+          <div className="modal-tabs">
+            <button
+              type="button"
+              className={`modal-tab ${tab === 'general' ? 'active' : ''}`}
+              onClick={() => setTab('general')}
+            >
+              <Sliders size={13} />
+              <span>常规与引擎</span>
+            </button>
+            <button
+              type="button"
+              className={`modal-tab ${tab === 'commands' ? 'active' : ''}`}
+              onClick={() => setTab('commands')}
+            >
+              <Terminal size={13} />
+              <span>快捷指令 ({draft.customSlashCommands?.length || 0})</span>
+            </button>
+            <button
+              type="button"
+              className={`modal-tab ${tab === 'storage' ? 'active' : ''}`}
+              onClick={() => setTab('storage')}
+            >
+              <HardDrive size={13} />
+              <span>存储与清理</span>
+            </button>
+          </div>
+          <button type="button" className="icon-btn" onClick={onClose} title="关闭">
+            <X size={16} />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="modal-body">
+          {tab === 'general' && (
+            <>
+              <div className="field-group">
+                <label>Claude Code 可执行文件路径（留空则自动检测）</label>
+                <div className="input-row">
+                  <input
+                    type="text"
+                    placeholder="自动检测，例如 C:\Users\...\claude.exe"
+                    value={draft.claudePath}
+                    onChange={(e) => setDraft({ ...draft, claudePath: e.target.value })}
+                  />
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={handleCheck}
+                    disabled={checking}
+                  >
+                    <RefreshCw size={13} className={checking ? 'spin' : ''} />
+                    <span>检测</span>
+                  </button>
+                </div>
+                <div className={`binary-badge ${binaryState.found ? 'ok' : 'err'}`}>
+                  {binaryState.found ? (
+                    <>
+                      <CheckCircle2 size={14} />
+                      <span>
+                        已就绪：{binaryState.version} · {binaryState.path}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <AlertTriangle size={14} />
+                      <span>未检测到 Claude Code，请手动指定 claude.exe 或 claude.cmd 路径</span>
+                    </>
+                  )}
+                </div>
+                <p className="field-hint">
+                  显示绿色「已就绪」时留空即可，仅在自动检测失败或切换多版本 CLI 时手动填写。
+                </p>
+              </div>
+
+              <div className="field-row-3col">
+                <div className="field-group">
+                  <label>默认权限模式</label>
+                  <select
+                    value={draft.defaultPermissionMode}
+                    onChange={(e) =>
+                      setDraft({ ...draft, defaultPermissionMode: e.target.value as PermissionMode })
+                    }
+                  >
+                    {PERMISSION_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="field-group">
+                  <label>默认模型档位</label>
+                  <select
+                    value={draft.defaultModel}
+                    onChange={(e) => setDraft({ ...draft, defaultModel: e.target.value })}
+                  >
+                    {MODEL_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="field-group">
+                  <label>默认思考强度 (Effort)</label>
+                  <select
+                    value={draft.defaultEffort}
+                    onChange={(e) =>
+                      setDraft({ ...draft, defaultEffort: e.target.value as EffortLevel })
+                    }
+                  >
+                    {EFFORT_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <p className="field-hint -mt-6">
+                {PERMISSION_OPTIONS.find((o) => o.value === draft.defaultPermissionMode)?.desc}
+              </p>
+
+              <div className="field-group">
+                <label>自定义全局指令 / Agent 偏好（可选）</label>
+                <textarea
+                  rows={3}
+                  className="modal-textarea"
+                  placeholder="例如：代码默认使用 TypeScript + 函数式风格；导出报告默认带目录摘要；回答尽量精炼…"
+                  value={draft.customSystemPrompt || ''}
+                  onChange={(e) => setDraft({ ...draft, customSystemPrompt: e.target.value })}
+                />
+              </div>
+
+              <div className="field-row-3col">
+                <div className="field-group">
+                  <label>外观主题</label>
+                  <div className="segmented">
+                    <button
+                      type="button"
+                      className={draft.theme === 'dark' ? 'active' : ''}
+                      onClick={() => setDraft({ ...draft, theme: 'dark' })}
+                    >
+                      深色
+                    </button>
+                    <button
+                      type="button"
+                      className={draft.theme === 'light' ? 'active' : ''}
+                      onClick={() => setDraft({ ...draft, theme: 'light' })}
+                    >
+                      浅色
+                    </button>
+                  </div>
+                </div>
+
+                <div className="field-group">
+                  <label>关闭主窗口行为</label>
+                  <div className="segmented">
+                    <button
+                      type="button"
+                      className={draft.minimizeToTray !== false ? 'active' : ''}
+                      onClick={() => setDraft({ ...draft, minimizeToTray: true })}
+                    >
+                      托盘常驻
+                    </button>
+                    <button
+                      type="button"
+                      className={draft.minimizeToTray === false ? 'active' : ''}
+                      onClick={() => setDraft({ ...draft, minimizeToTray: false })}
+                    >
+                      直接退出
+                    </button>
+                  </div>
+                </div>
+
+                <div className="field-group">
+                  <label>后台任务完成提醒</label>
+                  <div className="segmented">
+                    <button
+                      type="button"
+                      className={draft.notifyOnComplete !== false ? 'active' : ''}
+                      onClick={() => setDraft({ ...draft, notifyOnComplete: true })}
+                    >
+                      开启
+                    </button>
+                    <button
+                      type="button"
+                      className={draft.notifyOnComplete === false ? 'active' : ''}
+                      onClick={() => setDraft({ ...draft, notifyOnComplete: false })}
+                    >
+                      静默
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="shortcut-hint-bar">
+                <Keyboard size={14} />
+                <span>
+                  <code>Ctrl+Shift+Space</code> 全局呼出 · <code>Ctrl+Shift+A</code> 全局区域截屏 ·{' '}
+                  <code>Ctrl+F</code> 会话内搜索 · <code>Ctrl+N</code> 新建会话
+                </span>
+              </div>
+            </>
+          )}
+
+          {tab === 'commands' && (
+            <div className="settings-subpanel">
+              <p className="field-hint">
+                在这里添加你的高频自定义 <code>/</code> 快捷指令（如 <code>/翻译</code>、
+                <code>/周报</code>、<code>/重构</code>），保存后在输入框输入 <code>/</code>{' '}
+                即可一键调用。
+              </p>
+
+              <div className="custom-cmd-form">
+                <div className="field-row-2col">
+                  <div className="field-group">
+                    <label>指令名</label>
+                    <input
+                      type="text"
+                      placeholder="例如 /翻译 或 /周报"
+                      value={newCmd}
+                      onChange={(e) => setNewCmd(e.target.value)}
+                    />
+                  </div>
+                  <div className="field-group">
+                    <label>显示标题</label>
+                    <input
+                      type="text"
+                      placeholder="例如 中英地道互译"
+                      value={newTitle}
+                      onChange={(e) => setNewTitle(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="field-group">
+                  <label>Prompt 模板内容</label>
+                  <textarea
+                    rows={2}
+                    className="modal-textarea"
+                    placeholder="例如：请将以下内容翻译为地道流畅的中文/英文，保留专业术语与排版格式："
+                    value={newPrompt}
+                    onChange={(e) => setNewPrompt(e.target.value)}
+                  />
+                </div>
+                <div className="custom-cmd-form-bar">
+                  <label className="checkbox-label">
+                    <input
+                      type="checkbox"
+                      checked={newAutoSend}
+                      onChange={(e) => setNewAutoSend(e.target.checked)}
+                    />
+                    <span>选中指令后直接发送（不勾选则填充到输入框等待补充）</span>
+                  </label>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={handleAddCustomCmd}
+                    disabled={!newCmd.trim() || !newPrompt.trim()}
+                  >
+                    <Plus size={13} />
+                    <span>添加指令</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="custom-cmd-list">
+                {(draft.customSlashCommands || []).length === 0 ? (
+                  <div className="custom-cmd-empty">暂无自定义快捷指令，上方添加后点击「保存设置」即可生效。</div>
+                ) : (
+                  (draft.customSlashCommands || []).map((c) => (
+                    <div key={c.id} className="custom-cmd-row">
+                      <span className="slash-cmd">{c.cmd}</span>
+                      <div className="custom-cmd-meta">
+                        <div className="custom-cmd-title">
+                          {c.title}
+                          {c.autoSend && <span className="cmd-autosend-tag">直发</span>}
+                        </div>
+                        <div className="custom-cmd-prompt">{c.prompt}</div>
+                      </div>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        title="删除此指令"
+                        onClick={() => handleDeleteCustomCmd(c.id)}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+
+          {tab === 'storage' && (
+            <div className="settings-subpanel">
+              <p className="field-hint">
+                会话数据已升级为<strong>按会话独立分文件 + 紧凑序列化存储</strong>，删除会话或历史截图后可在此一键回收未被引用的孤立缓存图片，释放磁盘空间。
+              </p>
+
+              {stats ? (
+                <div className="storage-grid">
+                  <div className="storage-card">
+                    <div className="storage-card-label">会话记录存储</div>
+                    <div className="storage-card-val">{formatSize(stats.sessionsBytes)}</div>
+                    <div className="storage-card-sub">共 {stats.sessionCount} 个会话（分文件紧凑格式）</div>
+                  </div>
+                  <div className="storage-card">
+                    <div className="storage-card-label">对话截屏与附件图</div>
+                    <div className="storage-card-val">{formatSize(stats.pastedBytes)}</div>
+                    <div className="storage-card-sub">
+                      共 {stats.pastedCount} 张 · 孤立可回收 {stats.orphanPastedCount} 张（
+                      {formatSize(stats.orphanPastedBytes)}）
+                    </div>
+                  </div>
+                  <div className="storage-card">
+                    <div className="storage-card-label">临时截屏缓存</div>
+                    <div className="storage-card-val">{formatSize(stats.tempCapturesBytes)}</div>
+                    <div className="storage-card-sub">共 {stats.tempCapturesCount} 个临时文件</div>
+                  </div>
+                </div>
+              ) : (
+                <div className="custom-cmd-empty">正在统计存储占用…</div>
+              )}
+
+              <div className="storage-actions-row">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => void handleCleanupCache()}
+                  disabled={cleaning}
+                >
+                  <Trash2 size={13} />
+                  <span>{cleaning ? '清理中…' : '一键清理孤立截图与临时缓存'}</span>
+                </button>
+                {cleanNotice && <span className="storage-clean-notice">{cleanNotice}</span>}
+              </div>
+            </div>
+          )}
+
+          <div className="modal-footer">
+            <button type="button" className="btn-secondary" onClick={onClose}>
+              取消
+            </button>
+            <button type="submit" className="btn-primary" disabled={saving}>
+              {saving ? '保存中…' : '保存设置'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};

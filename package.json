@@ -1,0 +1,98 @@
+{
+  "name": "claude-code-desktop",
+  "version": "1.0.0",
+  "description": "Minimalist Agent-style desktop frontend for local Claude Code CLI",
+  "main": "dist-electron/main.cjs",
+  "scripts": {
+    "dev:renderer": "vite",
+    "build:renderer": "vite build",
+    "build:electron": "esbuild electron/main.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/main.cjs && esbuild electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/preload.cjs && esbuild electron/snipperPreload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/snipper-preload.cjs && esbuild electron/mcpServer.ts --bundle --platform=node --format=cjs --outfile=dist-electron/mcp-server.cjs",
+    "build": "npm run build:renderer && npm run build:electron",
+    "dist": "npm run build && electron-builder --win",
+    "start": "electron .",
+    "dev": "concurrently -k \"npm run dev:renderer\" \"wait-on http://localhost:5173 && npm run build:electron && cross-env VITE_DEV_SERVER_URL=http://localhost:5173 electron .\""
+  },
+  "build": {
+    "appId": "com.local.claudecodedesktop",
+    "productName": "Claude Code",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "assets/claude-agent-v2.ico",
+      "assets/claude-flat-icon.ico",
+      "assets/fastcap.exe",
+      "assets/icon.png",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "assets/**",
+      "dist-electron/mcp-server.cjs"
+    ],
+    "win": {
+      "icon": "assets/claude-agent-v2.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "signExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Claude Code",
+      "artifactName": "Claude-Code-Setup-${version}.exe"
+    },
+    "portable": {
+      "artifactName": "Claude-Code-Portable-${version}.exe"
+    }
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "highlight.js": "^11.11.1",
+    "jszip": "^3.10.2",
+    "katex": "^0.19.1",
+    "lucide-react": "^0.511.0",
+    "mammoth": "^1.13.1",
+    "marked": "^18.4.1",
+    "mermaid": "^13.0.0",
+    "pdf-parse": "^1.1.1",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "react-markdown": "^10.1.0",
+    "rehype-highlight": "^7.0.2",
+    "rehype-katex": "^7.0.1",
+    "remark-gfm": "^4.0.1",
+    "remark-math": "^6.0.0",
+    "xlsx": "^0.18.5",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "concurrently": "^9.1.2",
+    "cross-env": "^7.0.3",
+    "electron": "^35.2.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.25.4",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "wait-on": "^8.0.3"
+  }
+}
