@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import {
   Activity,
   AlertCircle,
@@ -89,12 +90,18 @@ function createSession(cwd: string, settings: AppSettings, ephemeral = false): S
 function hasSessionContent(
   session: Session,
   liveInput?: string,
-  liveAttachments?: AttachmentItem[]
+  liveAttachments?: AttachmentItem[],
+  liveQuote?: string
 ): boolean {
   if ((session.messages || []).length > 0) return true;
+  if (session.pinned) return true;
+  if (session.title && session.title !== '新会话' && session.title !== '私密临时会话') {
+    return true;
+  }
   const text = liveInput !== undefined ? liveInput : session.draftText || '';
+  const quote = liveQuote !== undefined ? liveQuote : session.draftQuote || '';
   const atts = liveAttachments !== undefined ? liveAttachments : session.draftAttachments || [];
-  return text.trim().length > 0 || atts.length > 0;
+  return text.trim().length > 0 || quote.trim().length > 0 || atts.length > 0;
 }
 
 function getFolderBaseName(folderPath: string): string {
@@ -159,6 +166,7 @@ function applyEventWithBranch(
   const user = session.messages[userIndex];
   if (user?.role !== 'user' || !user.restartFromUserId || !user.executionCwd) return applyClaudeEvent(sessions, event);
   if (event.kind === 'result' && event.isError) {
+    // A failed launch still needs its original branch anchor for the next retry.
     return applyClaudeEvent(sessions, { ...event, claudeSessionId: undefined });
   }
   const start = session.messages.findIndex(m => m.id === user.restartFromUserId && m.role === 'user');
@@ -509,6 +517,286 @@ const QUICK_PROMPTS = [
   },
 ];
 
+interface MessageItemProps {
+  msg: ChatMessage;
+  sessionCwd: string;
+  isCurrentRunning: boolean;
+  isFindMatch: boolean;
+  isFindCurrent: boolean;
+  isEditingThis: boolean;
+  editingText: string;
+  isCopied: boolean;
+  isDocxExported: boolean;
+  isPdfExported: boolean;
+  onStartEdit: (msgId: string, currentText: string) => void;
+  onChangeEditText: (text: string) => void;
+  onCancelEdit: () => void;
+  onCommitEdit: (msg: ChatMessage) => void;
+  onOpenLightbox: (att: AttachmentItem) => void;
+  onCopyReply: (msgId: string, fullText: string) => void;
+  onExportReply: (msgId: string, format: 'docx' | 'pdf', fullText: string) => void;
+  onRetryAssistant: (msgId: string) => void;
+}
+
+const MessageItem = React.memo<MessageItemProps>(
+  ({
+    msg,
+    sessionCwd,
+    isCurrentRunning,
+    isFindMatch,
+    isFindCurrent,
+    isEditingThis,
+    editingText,
+    isCopied,
+    isDocxExported,
+    isPdfExported,
+    onStartEdit,
+    onChangeEditText,
+    onCancelEdit,
+    onCommitEdit,
+    onOpenLightbox,
+    onCopyReply,
+    onExportReply,
+    onRetryAssistant,
+  }) => {
+    const matchCls = isFindCurrent ? 'is-find-current' : isFindMatch ? 'is-find-match' : '';
+    const effectiveBaseCwd = msg.executionCwd ?? sessionCwd;
+
+    if (msg.role === 'user') {
+      const msgAtts = msg.attachments || [];
+      return (
+        <div data-msg-id={msg.id} className={`msg-row user-row ${matchCls}`}>
+          {!isCurrentRunning && !isEditingThis && (
+            <button
+              type="button"
+              className="user-edit-btn"
+              title="编辑此条提问并重新发送"
+              onClick={() => onStartEdit(msg.id, msg.text || '')}
+            >
+              <Pencil size={12} />
+            </button>
+          )}
+          <div className={`user-bubble ${isEditingThis ? 'is-editing' : ''}`}>
+            {msg.quote && (
+              <div className="msg-quote-block" title={msg.quote}>
+                <CornerDownRight size={12} className="msg-quote-icon" />
+                <span className="msg-quote-text">{msg.quote}</span>
+              </div>
+            )}
+            {msgAtts.length > 0 && (
+              <div className="msg-attachments">
+                {msgAtts.map((att) =>
+                  att.kind === 'image' && att.thumbnailDataUrl ? (
+                    <button
+                      key={att.id}
+                      type="button"
+                      className="msg-attach-thumb"
+                      title={`点击放大预览：${att.name}`}
+                      onClick={() => onOpenLightbox(att)}
+                    >
+                      <img src={att.thumbnailDataUrl} alt={att.name} />
+                    </button>
+                  ) : (
+                    <button
+                      key={att.id}
+                      type="button"
+                      className="msg-attach-chip"
+                      title={`打开：${att.path}`}
+                      onClick={() => void window.desktopAPI.openPath(att.path, effectiveBaseCwd)}
+                    >
+                      {att.kind === 'folder' ? (
+                        <Folder size={13} />
+                      ) : att.kind === 'image' ? (
+                        <ImageIcon size={13} />
+                      ) : (
+                        <File size={13} />
+                      )}
+                      <span className="attach-chip-name">{att.name}</span>
+                    </button>
+                  )
+                )}
+              </div>
+            )}
+            {isEditingThis ? (
+              <div className="user-edit-box">
+                <textarea
+                  className="user-edit-textarea"
+                  rows={3}
+                  autoFocus
+                  value={editingText}
+                  onChange={(e) => onChangeEditText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      onCancelEdit();
+                    } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                      e.preventDefault();
+                      onCommitEdit(msg);
+                    }
+                  }}
+                />
+                <div className="user-edit-actions">
+                  <button type="button" className="btn-secondary btn-xs" onClick={onCancelEdit}>
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-primary btn-xs"
+                    onClick={() => onCommitEdit(msg)}
+                  >
+                    保存并重发
+                  </button>
+                </div>
+              </div>
+            ) : (
+              msg.text && <div className="user-bubble-text">{msg.text}</div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    const blocks = msg.blocks || [];
+    const isStreaming = msg.status === 'streaming';
+    const fullReplyText = blocks
+      .filter(
+        (b): b is Extract<typeof b, { type: 'text' }> => b.type === 'text' && Boolean(b.text.trim())
+      )
+      .map((b) => b.text.trim())
+      .join('\n\n');
+    const tokenSummary = formatTokens(msg.meta?.inputTokens, msg.meta?.outputTokens);
+    const showFooter =
+      !isStreaming &&
+      Boolean(
+        fullReplyText ||
+          msg.status === 'error' ||
+          msg.status === 'aborted' ||
+          msg.meta?.durationMs ||
+          msg.meta?.costUsd ||
+          msg.meta?.model
+      );
+
+    return (
+      <div data-msg-id={msg.id} className={`msg-row assistant-row ${matchCls}`}>
+        <div className="assistant-avatar">
+          <BrandLogo size={26} radius={7} />
+        </div>
+        <div className="assistant-content">
+          {blocks.length === 0 && isStreaming && (
+            <div className="streaming-placeholder">
+              <Loader2 size={14} className="spin" />
+              <span>Claude 正在启动并思考…</span>
+            </div>
+          )}
+
+          {blocks.map((block) => {
+            if (block.type === 'thinking') {
+              return <ThinkingCard key={block.key} block={block} />;
+            }
+            if (block.type === 'tool_use') {
+              return (
+                <ToolCallCard key={block.key} block={block} baseCwd={effectiveBaseCwd} />
+              );
+            }
+            if (block.type === 'text' && block.text) {
+              return <MarkdownView key={block.key} content={block.text} />;
+            }
+            return null;
+          })}
+
+          {msg.status === 'aborted' && <div className="status-note">已手动停止生成</div>}
+
+          {msg.status === 'error' && (
+            <div className="error-box">
+              <AlertCircle size={15} />
+              <div className="error-body">
+                <div className="error-title">
+                  {msg.resumeFailed ? '历史上下文续接失败' : '执行出错'}
+                </div>
+                <pre className="error-text">{msg.error || msg.stderr}</pre>
+                {msg.resumeFailed && !isCurrentRunning && (
+                  <button
+                    type="button"
+                    className="error-retry-btn"
+                    onClick={() => onRetryAssistant(msg.id)}
+                  >
+                    <RotateCcw size={12} />
+                    <span>用保留历史重建会话并重试</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {showFooter && (
+            <div className="msg-footer">
+              {fullReplyText && (
+                <>
+                  <button
+                    type="button"
+                    className="msg-copy-btn"
+                    onClick={() => onCopyReply(msg.id, fullReplyText)}
+                    title="复制整条回复"
+                  >
+                    {isCopied ? <Check size={12} /> : <Copy size={12} />}
+                    <span>{isCopied ? '已复制' : '复制'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="msg-copy-btn"
+                    onClick={() => onExportReply(msg.id, 'docx', fullReplyText)}
+                    title="零 Token 本地直接导出本条回复为桌面 Word (.docx)"
+                  >
+                    {isDocxExported ? <Check size={12} /> : <FileText size={12} />}
+                    <span>{isDocxExported ? '已导出' : 'Word'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="msg-copy-btn"
+                    onClick={() => onExportReply(msg.id, 'pdf', fullReplyText)}
+                    title="零 Token 本地直接导出本条回复为桌面 A4 PDF"
+                  >
+                    {isPdfExported ? <Check size={12} /> : <FileDown size={12} />}
+                    <span>{isPdfExported ? '已导出' : 'PDF'}</span>
+                  </button>
+                </>
+              )}
+              {!isCurrentRunning && (
+                <button
+                  type="button"
+                  className="msg-copy-btn"
+                  onClick={() => onRetryAssistant(msg.id)}
+                  title="重新生成此轮回复"
+                >
+                  <RotateCcw size={12} />
+                  <span>重试</span>
+                </button>
+              )}
+              {msg.meta?.model && <span>{msg.meta.model}</span>}
+              {msg.meta?.durationMs && <span>{formatDuration(msg.meta.durationMs)}</span>}
+              {tokenSummary && <span>{tokenSummary}</span>}
+              {msg.meta?.cacheHitRate !== undefined && (
+                <span
+                  className={`cache-hit-badge ${msg.meta.cacheHitRate >= 50 ? 'is-good' : ''}`}
+                  title={`本轮提示词缓存命中率 ${msg.meta.cacheHitRate}%（命中 ${
+                    msg.meta.cacheReadTokens?.toLocaleString() || 0
+                  } tokens）`}
+                >
+                  缓存 {msg.meta.cacheHitRate}%
+                </span>
+              )}
+              {msg.meta?.costUsd !== undefined && msg.meta.costUsd > 0 && (
+                <span>{formatCost(msg.meta.costUsd)}</span>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+);
+
+MessageItem.displayName = 'MessageItem';
+
 export function App() {
   const [ready, setReady] = useState(false);
   const [defaultCwd, setDefaultCwd] = useState('');
@@ -543,6 +831,8 @@ export function App() {
   const [input, setInput] = useState('');
   const [slashMenuOpen, setSlashMenuOpen] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [dismissedSlashInput, setDismissedSlashInput] = useState<string | null>(null);
+  const slashListRef = useRef<HTMLDivElement | null>(null);
 
   const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
   const [quoteText, setQuoteText] = useState('');
@@ -576,18 +866,52 @@ export function App() {
   const isComposingRef = useRef(false);
   const dragDepthRef = useRef(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const chatContainerRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const programmaticScrollUntilRef = useRef(0);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const lastSaveAtRef = useRef<number>(Date.now());
+  const pendingBranchSessionsRef = useRef<Set<string>>(new Set());
+  const pendingDeltaEventsRef = useRef<
+    Array<{ event: ClaudeStreamEvent; capturedRunEpoch?: number }>
+  >([]);
+  const deltaRafIdRef = useRef<number | null>(null);
 
   // Fresh refs for race-free async queue dispatching across stream exit events
   const sessionsRef = useRef<Session[]>(sessions);
   sessionsRef.current = sessions;
-  const composerRef = useRef({ ready, activeSessionId, input, attachments });
-  composerRef.current = { ready, activeSessionId, input, attachments };
+  const updateSessions = useCallback((updater: (prev: Session[]) => Session[]) => {
+    setSessions((prev) => {
+      const next = updater(prev);
+      sessionsRef.current = next;
+      return next;
+    });
+  }, []);
+  const composerRef = useRef({ ready, activeSessionId, input, attachments, quoteText });
+  composerRef.current = { ready, activeSessionId, input, attachments, quoteText };
   const settingsRef = useRef<AppSettings>(settings);
-  settingsRef.current = settings;
+  // Compute changes only after earlier saves finish, so a quick theme/favorite click
+  // cannot restore a previously trusted directory from a stale copy of the settings.
+  const settingsWrite = useRef(Promise.resolve());
+  const changeSettings = useCallback((change: (current: AppSettings) => AppSettings) => {
+    const task = settingsWrite.current.then(async () => {
+      const saved = await window.desktopAPI.saveSettings(change(settingsRef.current));
+      settingsRef.current = saved;
+      setSettings(saved);
+      return saved;
+    });
+    settingsWrite.current = task.then(() => {}, () => {});
+    return task;
+  }, []);
+  const saveQuickSetting = useCallback(async (change: (current: AppSettings) => AppSettings) => {
+    try {
+      await changeSettings(change);
+    } catch (err) {
+      setSaveErrorNotice(`设置未保存，仍沿用原配置。${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [changeSettings]);
   const runningSessionsRef = useRef<Set<string>>(runningSessions);
   runningSessionsRef.current = runningSessions;
   const queuedBySessionRef = useRef<Record<string, QueuedMessageItem[]>>(queuedBySession);
@@ -661,8 +985,14 @@ export function App() {
       setDefaultCwd(info.defaultCwd);
       setBinary(info.binary);
       setSettings(info.settings);
+      settingsRef.current = info.settings;
       setAlwaysOnTop(Boolean(info.alwaysOnTop));
       document.documentElement.setAttribute('data-theme', info.settings.theme);
+      try {
+        localStorage.setItem('ccd-theme', info.settings.theme);
+      } catch {
+        // ignore storage errors
+      }
 
       if (info.sessions.length > 0) {
         const nonEmpty = info.sessions.filter((s) => hasSessionContent(s));
@@ -673,12 +1003,15 @@ export function App() {
           if (pa !== pb) return pb - pa;
           return b.updatedAt - a.updatedAt;
         });
+        sessionsRef.current = sorted;
         setSessions(sorted);
         setActiveSessionId(sorted[0].id);
         setInput(sorted[0].draftText || '');
         setAttachments(sorted[0].draftAttachments || []);
+        setQuoteText(sorted[0].draftQuote || '');
       } else {
         const first = createSession(info.defaultCwd, info.settings);
+        sessionsRef.current = [first];
         setSessions([first]);
         setActiveSessionId(first.id);
       }
@@ -718,22 +1051,22 @@ export function App() {
   // Unified launch-failure finalizer: clears running state, marks message error, strips preempt & freezes queue
   const finalizeFailedLaunch = useCallback(
     (sessionId: string, runId: string, assistantMsgId: string, errMsg: string) => {
+      if (activeRunIdBySessionRef.current.get(sessionId) !== runId) return;
       runCwdKeyByRunIdRef.current.delete(runId);
       runWorkspaceEpochByRunIdRef.current.delete(runId);
-      if (activeRunIdBySessionRef.current.get(sessionId) === runId) {
-        activeRunIdBySessionRef.current.delete(sessionId);
-      }
+      activeRunIdBySessionRef.current.delete(sessionId);
       setRunningSessions((prev) => {
         const next = new Set(prev);
         next.delete(sessionId);
         runningSessionsRef.current = next;
         return next;
       });
-      setSessions((prev) => {
-        const next: Session[] = prev.map((s) =>
+      updateSessions((prev) => {
+        return prev.map((s) =>
           s.id === sessionId
             ? {
                 ...s,
+                updatedAt: Date.now(),
                 messages: s.messages.map((m) =>
                   m.id === assistantMsgId
                     ? { ...m, status: 'error' as const, error: errMsg }
@@ -742,8 +1075,6 @@ export function App() {
               }
             : s
         );
-        sessionsRef.current = next;
-        return next;
       });
       if ((queuedBySessionRef.current[sessionId]?.length || 0) > 0) {
         clearSessionPreemptFlags(sessionId);
@@ -794,9 +1125,9 @@ export function App() {
             ? targetSession.permissionMode
             : curSettings.defaultPermissionMode;
       const effectiveEffort = targetSession.effort || curSettings.defaultEffort || '';
-      // Explicit 3-state model resolution: explicit Flash ('deepseek-flash[1m]') ALWAYS overrides default Pro
+      // Explicit 3-state model resolution: preserve frozen empty default ('') as well as explicit Flash/Pro
       const rawModel =
-        payload.overrideModel !== undefined && payload.overrideModel !== ''
+        payload.overrideModel !== undefined
           ? payload.overrideModel
           : targetSession.model || curSettings.defaultModel || '';
       const effectiveModel = /deepseek-v4-pro/i.test(rawModel)
@@ -882,7 +1213,9 @@ export function App() {
                 title: nextTitle,
                 updatedAt: Date.now(),
                 // Only clear draft when explicitly submitted from composer; background queue MUST preserve unsent draft!
-                ...(payload.clearDraft ? { draftText: undefined, draftAttachments: undefined } : {}),
+                ...(payload.clearDraft
+                  ? { draftText: undefined, draftQuote: undefined, draftAttachments: undefined }
+                  : {}),
                 messages: [...s.messages, userMsg, assistantMsg],
               }
             : s
@@ -937,11 +1270,33 @@ export function App() {
     [filterMessagesForWorkspace, finalizeFailedLaunch]
   );
 
-  // Subscribe to Claude Code stream events with React-batch-safe immutable run context & unified freeze gate
+  const flushPendingDeltaEvents = useCallback(() => {
+    if (deltaRafIdRef.current !== null) {
+      window.cancelAnimationFrame(deltaRafIdRef.current);
+      deltaRafIdRef.current = null;
+    }
+    const batch = pendingDeltaEventsRef.current;
+    if (batch.length === 0) return;
+    pendingDeltaEventsRef.current = [];
+    updateSessions((prev) => {
+      let working = prev;
+      for (const item of batch) {
+        working = applyEventWithBranch(
+          working,
+          item.event,
+          item.capturedRunEpoch,
+          realPathMapRef.current
+        );
+      }
+      return working;
+    });
+  }, [updateSessions]);
+
+  // Subscribe to Claude Code stream events with rAF-coalesced deltas, immutable run context & unified freeze gate
   useEffect(() => {
     const unsubscribe = window.desktopAPI.onClaudeEvent((event) => {
       const expectedRunId = activeRunIdBySessionRef.current.get(event.sessionId);
-      if (event.runId && expectedRunId && event.runId !== expectedRunId) {
+      if (event.runId && event.runId !== expectedRunId) {
         return;
       }
 
@@ -952,7 +1307,22 @@ export function App() {
         ? runWorkspaceEpochByRunIdRef.current.get(event.runId)
         : undefined;
 
-      setSessions((prev) => {
+      // Coalesce high-frequency streaming deltas to display frame rate (60-120Hz) so Markdown/Code never freezes
+      if (event.kind === 'block_delta') {
+        pendingDeltaEventsRef.current.push({ event, capturedRunEpoch });
+        if (deltaRafIdRef.current === null) {
+          deltaRafIdRef.current = window.requestAnimationFrame(() => {
+            deltaRafIdRef.current = null;
+            flushPendingDeltaEvents();
+          });
+        }
+        return;
+      }
+
+      // Always flush any buffered deltas in strict arrival order before applying structural/terminal events
+      flushPendingDeltaEvents();
+
+      updateSessions((prev) => {
         let safeEvent = event;
         if ((event.kind === 'init' || event.kind === 'result') && event.claudeSessionId) {
           const sess = prev.find((s) => s.id === event.sessionId);
@@ -971,9 +1341,7 @@ export function App() {
                 : { ...event, claudeSessionId: undefined };
           }
         }
-        const next = applyEventWithBranch(prev, safeEvent, capturedRunEpoch, realPathMapRef.current);
-        sessionsRef.current = next;
-        return next;
+        return applyEventWithBranch(prev, safeEvent, capturedRunEpoch, realPathMapRef.current);
       });
 
       if (event.kind === 'exit') {
@@ -1117,22 +1485,34 @@ export function App() {
         }
       }
     });
-    return unsubscribe;
-  }, [clearSessionPreemptFlags, dispatchMessageToSession]);
+    return () => {
+      unsubscribe();
+      if (deltaRafIdRef.current !== null) {
+        window.cancelAnimationFrame(deltaRafIdRef.current);
+        deltaRafIdRef.current = null;
+      }
+    };
+  }, [clearSessionPreemptFlags, dispatchMessageToSession, flushPendingDeltaEvents, updateSessions]);
 
-  // Quit can precede both the composer and disk save timers. Include the live draft once.
+  // Quit can precede both the composer and disk save timers. Flush any rAF deltas and include the live draft once.
   useEffect(() => window.desktopAPI.onFinalSnapshot(() => {
+    // The IPC callback reads sessionsRef synchronously, before React's normal batched commit.
+    flushSync(flushPendingDeltaEvents);
     const draft = composerRef.current;
     if (!draft.ready) return null;
     globalQueueEpochRef.current += 1;
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     return sessionsRef.current.filter((s) => !s.ephemeral).map((s) =>
       s.id === draft.activeSessionId
-        ? { ...s, draftText: draft.input || undefined,
-            draftAttachments: draft.attachments.length ? draft.attachments : undefined }
+        ? {
+            ...s,
+            draftText: draft.input || undefined,
+            draftQuote: draft.quoteText || undefined,
+            draftAttachments: draft.attachments.length ? draft.attachments : undefined,
+          }
         : s
     );
-  }), []);
+  }), [flushPendingDeltaEvents]);
 
   // Persist sessions with adaptive debounce + 5s max-wait guarantee during long continuous streams
   useEffect(() => {
@@ -1157,43 +1537,52 @@ export function App() {
   useEffect(() => {
     if (!ready || !activeSessionId) return;
     const t = window.setTimeout(() => {
-      setSessions((prev) => {
+      updateSessions((prev) => {
         const target = prev.find((s) => s.id === activeSessionId);
         if (!target || target.ephemeral) return prev;
         const nextText = input || undefined;
+        const nextQuote = quoteText || undefined;
         const nextAtts = attachments.length > 0 ? attachments : undefined;
-        if (target.draftText === nextText && target.draftAttachments === nextAtts) return prev;
-        const next = prev.map((s) =>
+        if (
+          target.draftText === nextText &&
+          target.draftQuote === nextQuote &&
+          target.draftAttachments === nextAtts
+        ) {
+          return prev;
+        }
+        return prev.map((s) =>
           s.id === activeSessionId
-            ? { ...s, draftText: nextText, draftAttachments: nextAtts }
+            ? { ...s, draftText: nextText, draftQuote: nextQuote, draftAttachments: nextAtts }
             : s
         );
-        sessionsRef.current = next;
-        return next;
       });
     }, 400);
     return () => window.clearTimeout(t);
-  }, [ready, activeSessionId, input, attachments]);
-
-  // Sync active session privacy context to main process so global Ctrl+Shift+A / Tray snip routes private captures safely
-  useEffect(() => {
-    if (!ready || !activeSessionId) return;
-    const active = sessions.find((s) => s.id === activeSessionId);
-    window.desktopAPI.setActiveSessionContext?.({
-      sessionId: active?.id || activeSessionId,
-      ephemeral: Boolean(active?.ephemeral),
-    });
-  }, [ready, activeSessionId, sessions]);
-
-  // Apply theme attribute
-  useEffect(() => {
-    document.documentElement.setAttribute('data-theme', settings.theme);
-  }, [settings.theme]);
+  }, [ready, activeSessionId, input, quoteText, attachments, updateSessions]);
 
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId) || sessions[0] || null,
     [sessions, activeSessionId]
   );
+
+  // Sync active session privacy context ONLY when active session ID or ephemeral status changes (zero per-token IPC spam)
+  useEffect(() => {
+    if (!ready || !activeSession) return;
+    window.desktopAPI.setActiveSessionContext?.({
+      sessionId: activeSession.id,
+      ephemeral: Boolean(activeSession.ephemeral),
+    });
+  }, [ready, activeSession?.id, activeSession?.ephemeral]);
+
+  // Apply theme attribute & persist for zero-flash next boot
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', settings.theme);
+    try {
+      localStorage.setItem('ccd-theme', settings.theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [settings.theme]);
 
   const isCurrentRunning = activeSession ? runningSessions.has(activeSession.id) : false;
   const activeQueue = activeSession ? queuedBySession[activeSession.id] || [] : [];
@@ -1205,7 +1594,7 @@ export function App() {
     return counts;
   }, [queuedBySession]);
 
-  // Combined built-in + user custom slash commands
+  // Combined built-in + user custom slash commands (custom overrides built-in of same /cmd without duplicate keys)
   const allSlashCommands = useMemo<SlashCommandDef[]>(() => {
     const custom: SlashCommandDef[] = (settings.customSlashCommands || []).map((c) => ({
       cmd: c.cmd.startsWith('/') ? c.cmd : `/${c.cmd}`,
@@ -1215,13 +1604,19 @@ export function App() {
       text: c.prompt,
       isCustom: true,
     }));
-    return [...custom, ...BUILTIN_SLASH_COMMANDS];
+    const customSet = new Set(custom.map((c) => c.cmd.toLowerCase()));
+    return [...custom, ...BUILTIN_SLASH_COMMANDS.filter((b) => !customSet.has(b.cmd.toLowerCase()))];
   }, [settings.customSlashCommands]);
 
   // Filtered slash commands
   const matchingSlashCommands = useMemo(() => {
     const trimmed = input.trimStart();
-    if (trimmed.startsWith('/') && !trimmed.includes('\n') && !trimmed.includes(' ')) {
+    if (
+      trimmed.startsWith('/') &&
+      !trimmed.includes('\n') &&
+      !trimmed.includes(' ') &&
+      dismissedSlashInput !== input
+    ) {
       const q = trimmed.toLowerCase();
       return allSlashCommands.filter(
         (c) => c.cmd.toLowerCase().startsWith(q) || c.title.toLowerCase().includes(q.slice(1))
@@ -1231,18 +1626,24 @@ export function App() {
       return allSlashCommands;
     }
     return [];
-  }, [allSlashCommands, input, slashMenuOpen]);
+  }, [allSlashCommands, dismissedSlashInput, input, slashMenuOpen]);
 
-  // In-conversation Ctrl+F matching message IDs
+  // In-conversation Ctrl+F matching message IDs (includes text, quotes, attachments, tool params/results, and errors)
   const findMatchMsgIds = useMemo(() => {
     const q = findQuery.trim().toLowerCase();
     if (!findOpen || !q || !activeSession) return [] as string[];
     const matched: string[] = [];
     for (const m of activeSession.messages) {
-      let hay = (m.text || '') + '\n' + (m.quote || '');
+      let hay = `${m.text || ''}\n${m.quote || ''}\n${m.error || ''}\n${m.stderr || ''}`;
+      for (const att of m.attachments || []) {
+        hay += `\n${att.name}\n${att.path}`;
+      }
       for (const b of m.blocks || []) {
-        if (b.type === 'text' || b.type === 'thinking') hay += '\n' + b.text;
-        else if (b.type === 'tool_use') hay += '\n' + b.name + '\n' + (b.result || '');
+        if (b.type === 'text' || b.type === 'thinking') {
+          hay += '\n' + b.text;
+        } else if (b.type === 'tool_use') {
+          hay += `\n${b.name}\n${b.rawInputJson || JSON.stringify(b.input || {})}\n${b.result || ''}`;
+        }
       }
       if (hay.toLowerCase().includes(q)) {
         matched.push(m.id);
@@ -1250,6 +1651,8 @@ export function App() {
     }
     return matched;
   }, [activeSession, findOpen, findQuery]);
+
+  const findMatchMsgIdSet = useMemo(() => new Set(findMatchMsgIds), [findMatchMsgIds]);
 
   const currentFindMsgId =
     findMatchMsgIds.length > 0 ? findMatchMsgIds[findIndex % findMatchMsgIds.length] : null;
@@ -1283,45 +1686,97 @@ export function App() {
 
   const showSlashPalette =
     matchingSlashCommands.length > 0 &&
-    (slashMenuOpen || (input.trimStart().startsWith('/') && !input.includes('\n') && !input.trimStart().includes(' ')));
+    (slashMenuOpen ||
+      (dismissedSlashInput !== input &&
+        input.trimStart().startsWith('/') &&
+        !input.includes('\n') &&
+        !input.trimStart().includes(' ')));
 
   useEffect(() => {
     setSlashIndex(0);
   }, [matchingSlashCommands.length, input]);
 
-  // Smart auto-scroll when active session updates
+  // Auto-scroll selected item inside the `/` slash command palette on ArrowUp/ArrowDown
   useEffect(() => {
+    if (!showSlashPalette) return;
+    const selectedEl = slashListRef.current?.querySelector('.slash-item.is-selected');
+    selectedEl?.scrollIntoView({ block: 'nearest' });
+  }, [showSlashPalette, slashIndex]);
+
+  const pinScrollToBottom = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
+    programmaticScrollUntilRef.current = Date.now() + 80;
+    el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
+  }, []);
+
+  // Smart auto-scroll when active session updates
+  useEffect(() => {
     if (stickToBottomRef.current) {
-      el.scrollTop = el.scrollHeight;
+      pinScrollToBottom();
     }
-  }, [activeSession?.messages, activeSessionId]);
+  }, [activeSession?.messages, activeSessionId, pinScrollToBottom]);
+
+  // Keep pinned to bottom when async diagrams (e.g. Mermaid SVG) expand chat container height
+  useEffect(() => {
+    const container = chatContainerRef.current;
+    if (!container || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      if (stickToBottomRef.current) {
+        pinScrollToBottom();
+      }
+    });
+    ro.observe(container);
+    return () => ro.disconnect();
+  }, [activeSessionId, pinScrollToBottom]);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    setSelectionPopover(null);
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const nearBottom = distanceFromBottom < 80;
-    stickToBottomRef.current = nearBottom;
-    setShowScrollBottom(!nearBottom && el.scrollHeight > el.clientHeight + 200);
+    const curTop = el.scrollTop;
+    const prevTop = lastScrollTopRef.current;
+    lastScrollTopRef.current = curTop;
+
+    const isProgrammatic = Date.now() <= programmaticScrollUntilRef.current;
+    if (!isProgrammatic) {
+      setSelectionPopover((prev) => (prev ? null : prev));
+    }
+
+    const distanceFromBottom = el.scrollHeight - curTop - el.clientHeight;
+    // Immediately release auto-scroll lock on the first deliberate upward wheel/trackpad tick
+    if (!isProgrammatic && curTop < prevTop - 3) {
+      stickToBottomRef.current = false;
+    } else if (!isProgrammatic && distanceFromBottom < 36) {
+      stickToBottomRef.current = true;
+    }
+    const showBtn = !stickToBottomRef.current && distanceFromBottom >= 48 && el.scrollHeight > el.clientHeight + 160;
+    setShowScrollBottom((prev) => (prev === showBtn ? prev : showBtn));
   }, []);
 
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     stickToBottomRef.current = true;
-    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
     setShowScrollBottom(false);
-  }, []);
+    if (isCurrentRunning) {
+      pinScrollToBottom();
+    } else {
+      programmaticScrollUntilRef.current = Date.now() + 450;
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    }
+  }, [isCurrentRunning, pinScrollToBottom]);
 
-  // Auto-resize composer textarea
-  useEffect(() => {
+  // Auto-resize composer textarea synchronously before paint while preserving internal scrollTop on >7-line prompts
+  useLayoutEffect(() => {
     const ta = textareaRef.current;
     if (!ta) return;
+    const prevScrollTop = ta.scrollTop;
     ta.style.height = 'auto';
     ta.style.height = `${Math.min(ta.scrollHeight, 180)}px`;
+    if (ta.scrollHeight > 180) {
+      ta.scrollTop = prevScrollTop;
+    }
   }, [input]);
 
   const appendAttachments = useCallback((items: AttachmentItem[]) => {
@@ -1630,9 +2085,22 @@ export function App() {
     setTimeout(() => textareaRef.current?.focus(), 20);
   }, [selectionPopover]);
 
+  const resetTransientSessionUi = useCallback((closeSearchIfEmpty: boolean) => {
+    setSlashMenuOpen(false);
+    setDismissedSlashInput(null);
+    setSelectionPopover(null);
+    setWorkspaceMenuOpen(false);
+    setEditingMsgId(null);
+    setEditingMsgText('');
+    if (closeSearchIfEmpty) {
+      setFindOpen(false);
+      setFindQuery('');
+    }
+  }, []);
+
   const handleNewSession = useCallback(() => {
     const activeHasContent = activeSession
-      ? hasSessionContent(activeSession, input, attachments) ||
+      ? hasSessionContent(activeSession, input, attachments, quoteText) ||
         runningSessions.has(activeSession.id) ||
         (queuedBySession[activeSession.id]?.length || 0) > 0 ||
         hasPendingAsyncAttachment(activeSession.id)
@@ -1640,19 +2108,22 @@ export function App() {
 
     // Only reuse an existing blank session if it is ALREADY in normal (non-private) mode!
     if (activeSession && !activeSession.ephemeral && !activeHasContent) {
-      setSessions((prev) =>
-        prev.filter(
-          (s) =>
+      updateSessions((prev) =>
+        prev.filter((s) => {
+          const keep =
             s.id === activeSession.id ||
             hasSessionContent(s) ||
             runningSessions.has(s.id) ||
             (queuedBySession[s.id]?.length || 0) > 0 ||
-            hasPendingAsyncAttachment(s.id)
-        )
+            hasPendingAsyncAttachment(s.id);
+          if (!keep && s.ephemeral) {
+            void window.desktopAPI.cleanupPrivateSessionMedia(s.id);
+          }
+          return keep;
+        })
       );
-      setSlashMenuOpen(false);
       setQuoteText('');
-      setSelectionPopover(null);
+      resetTransientSessionUi(true);
       setTimeout(() => textareaRef.current?.focus(), 40);
       return;
     }
@@ -1665,46 +2136,56 @@ export function App() {
     const baseCwd = activeSession?.ephemeral
       ? lastNormalCwd
       : activeSession?.cwd || defaultCwd;
-    const fresh = createSession(baseCwd, settings);
+    const fresh = createSession(baseCwd, settingsRef.current);
 
-    setSessions((prev) => {
+    updateSessions((prev) => {
       const updated = prev
         .map((s) => {
           if (activeSession && s.id === activeSession.id) {
             return {
               ...s,
-              draftText: input,
+              draftText: input || undefined,
+              draftQuote: quoteText || undefined,
               draftAttachments: attachments.length > 0 ? attachments : undefined,
             };
           }
           return s;
         })
         .filter((s) => {
-          if (activeSession && s.id === activeSession.id) {
-            // Drop blank private session when transitioning to a fresh normal session
-            return activeHasContent;
+          const keep =
+            activeSession && s.id === activeSession.id
+              ? activeHasContent
+              : hasSessionContent(s) ||
+                runningSessions.has(s.id) ||
+                (queuedBySession[s.id]?.length || 0) > 0 ||
+                hasPendingAsyncAttachment(s.id);
+          if (!keep && s.ephemeral) {
+            void window.desktopAPI.cleanupPrivateSessionMedia(s.id);
           }
-          return (
-            hasSessionContent(s) ||
-            runningSessions.has(s.id) ||
-            (queuedBySession[s.id]?.length || 0) > 0 ||
-            hasPendingAsyncAttachment(s.id)
-          );
+          return keep;
         });
-      const next = [fresh, ...updated];
-      sessionsRef.current = next;
-      return next;
+      return [fresh, ...updated];
     });
 
     setActiveSessionId(fresh.id);
     setInput('');
-    setSlashMenuOpen(false);
     setAttachments([]);
     setQuoteText('');
-    setSelectionPopover(null);
+    resetTransientSessionUi(true);
     stickToBottomRef.current = true;
     setTimeout(() => textareaRef.current?.focus(), 40);
-  }, [activeSession, attachments, defaultCwd, hasPendingAsyncAttachment, input, queuedBySession, runningSessions, settings]);
+  }, [
+    activeSession,
+    attachments,
+    defaultCwd,
+    hasPendingAsyncAttachment,
+    input,
+    queuedBySession,
+    quoteText,
+    resetTransientSessionUi,
+    runningSessions,
+    updateSessions,
+  ]);
 
   const handleSelectSession = useCallback(
     (targetId: string) => {
@@ -1713,46 +2194,60 @@ export function App() {
       if (!target) return;
 
       const activeHasContent =
-        hasSessionContent(activeSession, input, attachments) ||
+        hasSessionContent(activeSession, input, attachments, quoteText) ||
         runningSessions.has(activeSession.id) ||
         (queuedBySession[activeSession.id]?.length || 0) > 0 ||
         hasPendingAsyncAttachment(activeSession.id);
 
-      setSessions((prev) => {
-        const next = prev
+      updateSessions((prev) =>
+        prev
           .map((s) => {
             if (s.id === activeSession.id && activeHasContent) {
               return {
                 ...s,
-                draftText: input,
+                draftText: input || undefined,
+                draftQuote: quoteText || undefined,
                 draftAttachments: attachments.length > 0 ? attachments : undefined,
               };
             }
             return s;
           })
           .filter((s) => {
-            if (s.id === targetId) return true;
-            if (s.id === activeSession.id) return activeHasContent;
-            return (
-              hasSessionContent(s) ||
-              runningSessions.has(s.id) ||
-              (queuedBySession[s.id]?.length || 0) > 0 ||
-              hasPendingAsyncAttachment(s.id)
-            );
-          });
-        sessionsRef.current = next;
-        return next;
-      });
+            const keep =
+              s.id === targetId
+                ? true
+                : s.id === activeSession.id
+                  ? activeHasContent
+                  : hasSessionContent(s) ||
+                    runningSessions.has(s.id) ||
+                    (queuedBySession[s.id]?.length || 0) > 0 ||
+                    hasPendingAsyncAttachment(s.id);
+            if (!keep && s.ephemeral) {
+              void window.desktopAPI.cleanupPrivateSessionMedia(s.id);
+            }
+            return keep;
+          })
+      );
 
       setActiveSessionId(targetId);
       setInput(target.draftText || '');
       setAttachments(target.draftAttachments || []);
-      setQuoteText('');
-      setSelectionPopover(null);
-      setSlashMenuOpen(false);
+      setQuoteText(target.draftQuote || '');
+      resetTransientSessionUi(target.messages.length === 0);
       stickToBottomRef.current = true;
     },
-    [activeSession, attachments, hasPendingAsyncAttachment, input, queuedBySession, runningSessions, sessions]
+    [
+      activeSession,
+      attachments,
+      hasPendingAsyncAttachment,
+      input,
+      queuedBySession,
+      quoteText,
+      resetTransientSessionUi,
+      runningSessions,
+      sessions,
+      updateSessions,
+    ]
   );
 
   // Global in-window keyboard shortcuts (Ctrl+N, Ctrl+,, Ctrl+B, Ctrl+F)
@@ -1770,6 +2265,7 @@ export function App() {
           e.preventDefault();
           setSidebarOpen((v) => !v);
         } else if (k === 'f') {
+          if (!activeSession || activeSession.messages.length === 0) return;
           e.preventDefault();
           setFindOpen(true);
           setTimeout(() => {
@@ -1779,14 +2275,14 @@ export function App() {
         }
       } else if (e.key === 'Escape' && lightbox) {
         setLightbox(null);
-      } else if (e.key === 'Escape' && findOpen) {
+      } else if (e.key === 'Escape' && findOpen && !settingsOpen) {
         setFindOpen(false);
         setFindQuery('');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [findOpen, handleNewSession, lightbox]);
+  }, [activeSession, findOpen, handleNewSession, lightbox, settingsOpen]);
 
   // Listen to global hotkey / System Tray actions from Electron main process
   useEffect(() => {
@@ -1838,17 +2334,23 @@ export function App() {
     return unsub;
   }, [appendAttachmentsToSession, handleNewSession]);
 
-  const handleRenameSession = useCallback((id: string, title: string) => {
-    setSessions((prev) =>
-      prev.map((s) => (s.id === id ? { ...s, title, updatedAt: Date.now() } : s))
-    );
-  }, []);
+  const handleRenameSession = useCallback(
+    (id: string, title: string) => {
+      updateSessions((prev) =>
+        prev.map((s) => (s.id === id ? { ...s, title, updatedAt: Date.now() } : s))
+      );
+    },
+    [updateSessions]
+  );
 
-  const handleTogglePinSession = useCallback((id: string) => {
-    setSessions((prev) =>
-      prev.map((s) => (s.id === id ? { ...s, pinned: !s.pinned } : s))
-    );
-  }, []);
+  const handleTogglePinSession = useCallback(
+    (id: string) => {
+      updateSessions((prev) =>
+        prev.map((s) => (s.id === id ? { ...s, pinned: !s.pinned } : s))
+      );
+    },
+    [updateSessions]
+  );
 
   const applyWorkspaceFolder = useCallback(
     async (folderPath: string) => {
@@ -1898,19 +2400,15 @@ export function App() {
       // Private temporary sessions MUST NOT record visited directories into global recentWorkspaces
       if (activeSession.ephemeral) return;
 
-      const curSettings = settingsRef.current;
-      const prevRecents = curSettings.recentWorkspaces || [];
-      const nextRecents = [
-        folderPath,
-        ...prevRecents.filter((p) => p.toLowerCase() !== folderPath.toLowerCase()),
-      ].slice(0, 10);
-      const saved = await window.desktopAPI.saveSettings({
-        ...curSettings,
-        recentWorkspaces: nextRecents,
-      });
-      setSettings(saved);
+      await saveQuickSetting(cur => ({
+        ...cur,
+        recentWorkspaces: [
+          folderPath,
+          ...(cur.recentWorkspaces || []).filter(p => normalizePathKey(p, realPathMapRef.current) !== nextCwdKey),
+        ].slice(0, 10),
+      }));
     },
-    [activeSession, bumpSessionQueueEpoch]
+    [activeSession, bumpSessionQueueEpoch, clearSessionPreemptFlags, saveQuickSetting]
   );
 
   const handlePickWorkspace = useCallback(async () => {
@@ -1923,116 +2421,130 @@ export function App() {
 
   const handleNewPrivateSession = useCallback(() => {
     const baseCwd = activeSession?.cwd || defaultCwd;
-    const fresh = createSession(baseCwd, settings, true);
-    setSessions((prev) => {
+    const fresh = createSession(baseCwd, settingsRef.current, true);
+    const activeHasContent = activeSession
+      ? hasSessionContent(activeSession, input, attachments, quoteText) ||
+        runningSessions.has(activeSession.id) ||
+        (queuedBySession[activeSession.id]?.length || 0) > 0 ||
+        hasPendingAsyncAttachment(activeSession.id)
+      : false;
+    updateSessions((prev) => {
       const updated = prev
         .map((s) => {
           if (activeSession && s.id === activeSession.id) {
             return {
               ...s,
-              draftText: input,
+              draftText: input || undefined,
+              draftQuote: quoteText || undefined,
               draftAttachments: attachments.length > 0 ? attachments : undefined,
             };
           }
           return s;
         })
         .filter((s) => {
-          if (activeSession && s.id === activeSession.id) {
-            return (
-              hasSessionContent(s, input, attachments) ||
-              runningSessions.has(s.id) ||
-              (queuedBySession[s.id]?.length || 0) > 0
-            );
+          const keep =
+            activeSession && s.id === activeSession.id
+              ? activeHasContent
+              : hasSessionContent(s) ||
+                runningSessions.has(s.id) ||
+                (queuedBySession[s.id]?.length || 0) > 0 ||
+                hasPendingAsyncAttachment(s.id);
+          if (!keep && s.ephemeral) {
+            void window.desktopAPI.cleanupPrivateSessionMedia(s.id);
           }
-          return (
-            hasSessionContent(s) ||
-            runningSessions.has(s.id) ||
-            (queuedBySession[s.id]?.length || 0) > 0
-          );
+          return keep;
         });
       return [fresh, ...updated];
     });
     setActiveSessionId(fresh.id);
     setInput('');
-    setSlashMenuOpen(false);
     setAttachments([]);
     setQuoteText('');
-    setSelectionPopover(null);
+    resetTransientSessionUi(true);
     stickToBottomRef.current = true;
     setTimeout(() => textareaRef.current?.focus(), 40);
-  }, [activeSession, attachments, defaultCwd, input, queuedBySession, runningSessions, settings]);
+  }, [
+    activeSession,
+    attachments,
+    defaultCwd,
+    hasPendingAsyncAttachment,
+    input,
+    queuedBySession,
+    quoteText,
+    resetTransientSessionUi,
+    runningSessions,
+    updateSessions,
+  ]);
 
-  const handleToggleTrustWorkspace = useCallback(
-    async (folderPath: string) => {
-      if (!folderPath) return;
-      const targetKey = normalizePathKey(folderPath, realPathMapRef.current);
-      const trusted = settings.trustedWorkspaces || [];
-      const exists = trusted.some(
-        (p) => normalizePathKey(p, realPathMapRef.current) === targetKey
-      );
-      const nextTrusted = exists
-        ? trusted.filter((p) => normalizePathKey(p, realPathMapRef.current) !== targetKey)
-        : [folderPath, ...trusted].slice(0, 40);
-      const saved = await window.desktopAPI.saveSettings({
-        ...settings,
-        trustedWorkspaces: nextTrusted,
-      });
-      setSettings(saved);
-    },
-    [settings]
-  );
+  const toggleWorkspaceSetting = useCallback(async (
+    folderPath: string, field: 'trustedWorkspaces' | 'favoriteWorkspaces', limit: number
+  ) => {
+    if (!folderPath) return;
+    const key = normalizePathKey(folderPath, realPathMapRef.current);
+    await saveQuickSetting(cur => {
+      const list = cur[field] || [];
+      const rest = list.filter(p => normalizePathKey(p, realPathMapRef.current) !== key);
+      return { ...cur, [field]: rest.length < list.length ? rest : [folderPath, ...list].slice(0, limit) };
+    });
+  }, [saveQuickSetting]);
 
-  const handleToggleFavoriteWorkspace = useCallback(
-    async (folderPath: string) => {
-      if (!folderPath) return;
-      const favs = settings.favoriteWorkspaces || [];
-      const exists = favs.some((p) => p.toLowerCase() === folderPath.toLowerCase());
-      const nextFavs = exists
-        ? favs.filter((p) => p.toLowerCase() !== folderPath.toLowerCase())
-        : [folderPath, ...favs].slice(0, 16);
-      const saved = await window.desktopAPI.saveSettings({
-        ...settings,
-        favoriteWorkspaces: nextFavs,
-      });
-      setSettings(saved);
-    },
-    [settings]
-  );
+  const handleToggleTrustWorkspace = useCallback((folderPath: string) =>
+    toggleWorkspaceSetting(folderPath, 'trustedWorkspaces', 40), [toggleWorkspaceSetting]);
+
+  const handleToggleFavoriteWorkspace = useCallback((folderPath: string) =>
+    toggleWorkspaceSetting(folderPath, 'favoriteWorkspaces', 16), [toggleWorkspaceSetting]);
 
   const handleCyclePermissionMode = useCallback(() => {
     if (!activeSession) return;
-    const cur = activeSession.permissionMode || settings.defaultPermissionMode || 'bypassPermissions';
+    const cur =
+      activeSession.permissionMode ||
+      settingsRef.current.defaultPermissionMode ||
+      'bypassPermissions';
     const idx = MODE_CYCLE.findIndex((m) => m.value === cur);
     const next = MODE_CYCLE[(idx + 1) % MODE_CYCLE.length].value;
-    setSessions((prev) =>
+    updateSessions((prev) =>
       prev.map((s) => (s.id === activeSession.id ? { ...s, permissionMode: next } : s))
     );
-  }, [activeSession, settings.defaultPermissionMode]);
+  }, [activeSession, updateSessions]);
 
   const handleCycleModel = useCallback(() => {
     if (!activeSession) return;
-    const effective = activeSession.model || settings.defaultModel || '';
+    const effective = activeSession.model || settingsRef.current.defaultModel || '';
     const isCurrentlyPro = /deepseek-v4-pro/i.test(effective);
     // Explicitly store target model ID so switching Flash ALWAYS overrides default Pro
     const next = isCurrentlyPro ? 'deepseek-flash[1m]' : 'deepseek-v4-pro[1m]';
-    setSessions((prev) =>
+    updateSessions((prev) =>
       prev.map((s) => (s.id === activeSession.id ? { ...s, model: next } : s))
     );
-  }, [activeSession, settings.defaultModel]);
+  }, [activeSession, updateSessions]);
 
   const handleExportReply = useCallback(
     async (msgId: string, format: 'docx' | 'pdf', fullText: string) => {
       if (!activeSession || !fullText.trim()) return;
       const key = `${msgId}-${format}`;
-      const res =
-        format === 'docx'
-          ? await window.desktopAPI.exportReplyDocx({ title: activeSession.title, markdown: fullText })
-          : await window.desktopAPI.exportReplyPdf({ title: activeSession.title, markdown: fullText });
-      if (res.ok) {
-        setExportedTag(key);
-        window.setTimeout(() => {
-          setExportedTag((prev) => (prev === key ? null : prev));
-        }, 2200);
+      try {
+        const res =
+          format === 'docx'
+            ? await window.desktopAPI.exportReplyDocx({
+                title: activeSession.title,
+                markdown: fullText,
+              })
+            : await window.desktopAPI.exportReplyPdf({
+                title: activeSession.title,
+                markdown: fullText,
+              });
+        if (res.ok) {
+          setExportedTag(key);
+          window.setTimeout(() => {
+            setExportedTag((prev) => (prev === key ? null : prev));
+          }, 2200);
+        } else {
+          setSaveErrorNotice(res.error || '导出文档失败，请检查目标文件是否被其他程序占用。');
+        }
+      } catch (err) {
+        setSaveErrorNotice(
+          `导出文档失败：${err instanceof Error ? err.message : String(err)}`
+        );
       }
     },
     [activeSession]
@@ -2060,13 +2572,20 @@ export function App() {
         executionCwd?: string;
       }
     ) => {
-      if (runningSessionsRef.current.has(sessionId)) return;
+      if (
+        runningSessionsRef.current.has(sessionId) ||
+        pendingBranchSessionsRef.current.has(sessionId)
+      ) {
+        return;
+      }
       const requestedTurnId = sessionsRef.current.find(s => s.id === sessionId)?.messages[truncateAtIndex]?.id;
       if (!requestedTurnId) return;
       const scheduledGlobal = globalQueueEpochRef.current;
       const scheduledSession = sessionQueueEpochRef.current.get(sessionId) || 0;
+      pendingBranchSessionsRef.current.add(sessionId);
 
       window.setTimeout(() => {
+        pendingBranchSessionsRef.current.delete(sessionId);
         if (globalQueueEpochRef.current !== scheduledGlobal) return;
         if ((sessionQueueEpochRef.current.get(sessionId) || 0) !== scheduledSession) return;
         if (runningSessionsRef.current.has(sessionId)) return;
@@ -2131,29 +2650,43 @@ export function App() {
 
   const handleExportSession = useCallback(async () => {
     if (!activeSession || activeSession.messages.length === 0) return;
-    const markdown = buildSessionMarkdown(activeSession);
-    const res = await window.desktopAPI.exportSessionMarkdown({
-      title: activeSession.title,
-      markdown,
-    });
-    if (res.ok && res.path) {
-      void window.desktopAPI.showItemInFolder(res.path);
+    try {
+      const markdown = buildSessionMarkdown(activeSession);
+      const res = await window.desktopAPI.exportSessionMarkdown({
+        title: activeSession.title,
+        markdown,
+      });
+      if (res.ok && res.path) {
+        void window.desktopAPI.showItemInFolder(res.path);
+      } else if (res.error) {
+        setSaveErrorNotice(res.error);
+      }
+    } catch (err) {
+      setSaveErrorNotice(`导出对话失败：${err instanceof Error ? err.message : String(err)}`);
     }
   }, [activeSession]);
 
   const handleCopyReply = useCallback((msgId: string, fullText: string) => {
     if (!fullText.trim()) return;
-    navigator.clipboard?.writeText(fullText).then(() => {
-      setCopiedMsgId(msgId);
-      window.setTimeout(() => {
-        setCopiedMsgId((prev) => (prev === msgId ? null : prev));
-      }, 1800);
-    });
+    navigator.clipboard
+      ?.writeText(fullText)
+      .then(() => {
+        setCopiedMsgId(msgId);
+        window.setTimeout(() => {
+          setCopiedMsgId((prev) => (prev === msgId ? null : prev));
+        }, 1800);
+      })
+      .catch(() => {
+        setSaveErrorNotice('复制失败：系统剪贴板当前被其他程序占用，请稍后重试。');
+      });
   }, []);
 
   const handleDeleteSession = useCallback(
     (id: string) => {
       const deleting = sessionsRef.current.find((s) => s.id === id);
+      if (runningSessions.has(id)) {
+        window.desktopAPI.abortSession(id);
+      }
       if (deleting?.ephemeral) {
         void window.desktopAPI.cleanupPrivateSessionMedia(id);
       }
@@ -2164,15 +2697,12 @@ export function App() {
         queuedBySessionRef.current = nextMap;
         setQueuedBySession(nextMap);
       }
-      if (runningSessions.has(id)) {
-        window.desktopAPI.abortSession(id);
-      }
 
       const remaining = sessionsRef.current.filter((s) => s.id !== id);
       let nextList: Session[];
       let nextActive: Session | null = null;
       if (remaining.length === 0) {
-        const fresh = createSession(defaultCwd, settings);
+        const fresh = createSession(defaultCwd, settingsRef.current);
         nextList = [fresh];
         nextActive = fresh;
       } else {
@@ -2190,12 +2720,11 @@ export function App() {
         setActiveSessionId(nextActive.id);
         setInput(nextActive.draftText || '');
         setAttachments(nextActive.draftAttachments || []);
-        setQuoteText('');
-        setEditingMsgId(null);
-        setSlashMenuOpen(false);
+        setQuoteText(nextActive.draftQuote || '');
+        resetTransientSessionUi(nextActive.messages.length === 0);
       }
     },
-    [activeSessionId, defaultCwd, runningSessions, settings]
+    [activeSessionId, bumpSessionQueueEpoch, defaultCwd, resetTransientSessionUi, runningSessions]
   );
 
   const handleRemoveQueuedItem = useCallback((sessionId: string, itemId: string) => {
@@ -2252,7 +2781,11 @@ export function App() {
       const cur = queuedBySessionRef.current[sessionId] || [];
       const rest = cur
         .filter((q) => q.id !== item.id)
-        .map((q) => (q.preempt ? { ...q, preempt: undefined } : q));
+        .map((q) =>
+          q.preempt || q.preemptForRunId
+            ? { ...q, preempt: undefined, preemptForRunId: undefined }
+            : q
+        );
 
       if (runningSessionsRef.current.has(sessionId)) {
         // Explicit user preemption authorizes running THIS item after aborting the current run (even if queue was frozen);
@@ -2310,7 +2843,11 @@ export function App() {
       const queue = queuedBySessionRef.current[sessionId];
       if (!queue || queue.length === 0) return;
       const [first, ...restRaw] = queue;
-      const rest = restRaw.map((q) => (q.preempt ? { ...q, preempt: undefined } : q));
+      const rest = restRaw.map((q) =>
+        q.preempt || q.preemptForRunId
+          ? { ...q, preempt: undefined, preemptForRunId: undefined }
+          : q
+      );
       const nextMap = { ...queuedBySessionRef.current };
       if (rest.length > 0) {
         nextMap[sessionId] = rest;
@@ -2363,7 +2900,9 @@ export function App() {
         const resolvedRawModel = activeSession.model || settingsRef.current.defaultModel || '';
         const resolvedFrozenModel = /deepseek-v4-pro/i.test(resolvedRawModel)
           ? 'deepseek-v4-pro[1m]'
-          : 'deepseek-flash[1m]';
+          : /deepseek-flash/i.test(resolvedRawModel)
+            ? 'deepseek-flash[1m]'
+            : '';
         const curCwdKey = normalizePathKey(activeSession.cwd, realPathMapRef.current);
         const isCwdTrustedNow = (settingsRef.current.trustedWorkspaces || []).some(
           (t) => normalizePathKey(t, realPathMapRef.current) === curCwdKey
@@ -2457,7 +2996,7 @@ export function App() {
       }
       if (item.kind === 'mode_plan') {
         if (activeSession) {
-          setSessions((prev) =>
+          updateSessions((prev) =>
             prev.map((s) => (s.id === activeSession.id ? { ...s, permissionMode: 'plan' } : s))
           );
         }
@@ -2467,7 +3006,7 @@ export function App() {
       }
       if (item.kind === 'mode_bypass') {
         if (activeSession) {
-          setSessions((prev) =>
+          updateSessions((prev) =>
             prev.map((s) =>
               s.id === activeSession.id ? { ...s, permissionMode: 'bypassPermissions' } : s
             )
@@ -2520,7 +3059,11 @@ export function App() {
     bumpSessionQueueEpoch(sid);
     const cur = queuedBySessionRef.current[sid];
     if (cur && cur.length > 0) {
-      const cleaned = cur.map((q) => (q.preempt ? { ...q, preempt: undefined } : q));
+      const cleaned = cur.map((q) =>
+        q.preempt || q.preemptForRunId
+          ? { ...q, preempt: undefined, preemptForRunId: undefined }
+          : q
+      );
       const nextMap = { ...queuedBySessionRef.current, [sid]: cleaned };
       queuedBySessionRef.current = nextMap;
       setQueuedBySession(nextMap);
@@ -2534,27 +3077,68 @@ export function App() {
     window.desktopAPI.abortSession(sid);
   }, [activeSession, bumpSessionQueueEpoch]);
 
-  const handleToggleTheme = useCallback(async () => {
-    const next: AppSettings = {
-      ...settings,
-      theme: settings.theme === 'dark' ? 'light' : 'dark',
-    };
-    const saved = await window.desktopAPI.saveSettings(next);
-    setSettings(saved);
-  }, [settings]);
+  const handleToggleTheme = useCallback(() =>
+    saveQuickSetting(cur => ({ ...cur, theme: cur.theme === 'dark' ? 'light' : 'dark' })),
+    [saveQuickSetting]
+  );
 
   const handleSaveSettings = useCallback(async (nextSettings: AppSettings) => {
-    const saved = await window.desktopAPI.saveSettings(nextSettings);
-    setSettings(saved);
-    const info = await window.desktopAPI.detectBinary(saved.claudePath);
-    setBinary(info);
-  }, []);
+    const saved = await changeSettings(current => ({
+      ...nextSettings,
+      trustedWorkspaces: current.trustedWorkspaces,
+      recentWorkspaces: current.recentWorkspaces,
+      favoriteWorkspaces: current.favoriteWorkspaces,
+    }));
+    try {
+      const info = await window.desktopAPI.detectBinary(saved.claudePath);
+      if (settingsRef.current.claudePath === saved.claudePath) setBinary(info);
+    } catch {
+      setSaveErrorNotice('配置已保存，但暂时未能重新检测 Claude Code。');
+    }
+  }, [changeSettings]);
 
   const handleRedetectBinary = useCallback(async (customPath?: string) => {
     const info = await window.desktopAPI.detectBinary(customPath);
     setBinary(info);
     return info;
   }, []);
+
+  const handleOpenSettings = useCallback(() => setSettingsOpen(true), []);
+  const handleCollapseSidebar = useCallback(() => setSidebarOpen(false), []);
+  const handleStartEditUserMessage = useCallback((msgId: string, currentText: string) => {
+    setEditingMsgId(msgId);
+    setEditingMsgText(currentText);
+  }, []);
+  const handleCancelEditUserMessage = useCallback(() => {
+    setEditingMsgId(null);
+    setEditingMsgText('');
+  }, []);
+
+  const extraReferencedPaths = useMemo(() => {
+    if (!settingsOpen) return undefined;
+    const paths: string[] = [];
+    for (const a of attachments) {
+      if (a.path) paths.push(a.path);
+    }
+    for (const list of Object.values(queuedBySession)) {
+      for (const q of list) {
+        for (const a of q.attachments || []) {
+          if (a.path) paths.push(a.path);
+        }
+      }
+    }
+    for (const s of sessions) {
+      for (const a of s.draftAttachments || []) {
+        if (a.path) paths.push(a.path);
+      }
+      for (const m of s.messages) {
+        for (const a of m.attachments || []) {
+          if (a.path) paths.push(a.path);
+        }
+      }
+    }
+    return [...new Set(paths)];
+  }, [attachments, queuedBySession, sessions, settingsOpen]);
 
   if (!ready || !activeSession) {
     return (
@@ -2588,32 +3172,15 @@ export function App() {
   })();
   const contextCompactPct = Math.min(100, Math.round((sessionContextTokens / AUTO_COMPACT_WINDOW) * 100));
   const favWorkspaces = settings.favoriteWorkspaces || [];
+  const favKeys = new Set(favWorkspaces.map((f) => normalizePathKey(f, realPathMap)));
   const recentWorkspaces = (settings.recentWorkspaces || []).filter(
-    (p) => !favWorkspaces.some((f) => f.toLowerCase() === p.toLowerCase())
+    (p) => !favKeys.has(normalizePathKey(p, realPathMap))
   );
-  const isCurrentCwdFav = favWorkspaces.some(
-    (f) => f.toLowerCase() === (activeSession.cwd || '').toLowerCase()
-  );
+  const activeCwdKey = normalizePathKey(activeSession.cwd || '', realPathMap);
+  const isCurrentCwdFav = Boolean(activeCwdKey && favKeys.has(activeCwdKey));
   const isCurrentCwdTrusted = (settings.trustedWorkspaces || []).some(
-    (t) =>
-      normalizePathKey(t, realPathMap) === normalizePathKey(activeSession.cwd || '', realPathMap)
+    (t) => normalizePathKey(t, realPathMap) === activeCwdKey
   );
-  const extraReferencedPaths: string[] = [];
-  for (const a of attachments) {
-    if (a.path) extraReferencedPaths.push(a.path);
-  }
-  for (const list of Object.values(queuedBySession)) {
-    for (const q of list) {
-      for (const a of q.attachments || []) {
-        if (a.path) extraReferencedPaths.push(a.path);
-      }
-    }
-  }
-  for (const s of sessions) {
-    for (const a of s.draftAttachments || []) {
-      if (a.path) extraReferencedPaths.push(a.path);
-    }
-  }
 
   return (
     <div className="app-shell">
@@ -2632,8 +3199,8 @@ export function App() {
           onTogglePinSession={handleTogglePinSession}
           onDeleteSession={handleDeleteSession}
           onToggleTheme={handleToggleTheme}
-          onOpenSettings={() => setSettingsOpen(true)}
-          onCollapse={() => setSidebarOpen(false)}
+          onOpenSettings={handleOpenSettings}
+          onCollapse={handleCollapseSidebar}
         />
       )}
 
@@ -2894,343 +3461,105 @@ export function App() {
         )}
 
         {/* Conversation Canvas */}
-        <main className="chat-scroll" ref={scrollRef} onScroll={handleScroll}>
-          <div className={`chat-container ${activeSession.messages.length === 0 ? 'is-empty' : ''}`}>
-            {activeSession.messages.length === 0 ? (
-              <div className="empty-state">
-                <div className="empty-badge">
-                  <BrandLogo size={60} radius={15} />
+        <div className="chat-stage">
+          <main className="chat-scroll" ref={scrollRef} onScroll={handleScroll}>
+            <div
+              ref={chatContainerRef}
+              className={`chat-container ${activeSession.messages.length === 0 ? 'is-empty' : ''}`}
+            >
+              {activeSession.messages.length === 0 ? (
+                <div className="empty-state">
+                  <div className="empty-badge">
+                    <BrandLogo size={60} radius={15} />
+                  </div>
+                  <h1>今天想一起完成什么？</h1>
+                  <p className="empty-subtitle">
+                    集代码工程、屏幕识图、文档解析与 Word / Excel / PDF 原生导出于一体的桌面全能 Agent。
+                  </p>
+
+                  {!binary.found && (
+                    <button
+                      type="button"
+                      className="warning-banner clickable"
+                      onClick={handleOpenSettings}
+                    >
+                      <AlertCircle size={15} />
+                      <span>未检测到本地 Claude Code，点击此处打开「设置」指定 claude.exe 路径。</span>
+                    </button>
+                  )}
+
+                  <div className="quick-grid">
+                    {QUICK_PROMPTS.map((item) => {
+                      const Icon = item.icon;
+                      return (
+                        <button
+                          key={item.label}
+                          type="button"
+                          className="quick-card"
+                          onClick={() => {
+                            if (item.prompt === '__ACTION_REGION_SNIP__') {
+                              void handleCaptureScreen();
+                            } else {
+                              void handleSend(item.prompt);
+                            }
+                          }}
+                        >
+                          <div className="quick-card-head">
+                            <span className="quick-card-icon">
+                              <Icon size={15} />
+                            </span>
+                            <span className="quick-card-title">{item.label}</span>
+                          </div>
+                          <span className="quick-card-desc">{item.desc}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-                <h1>今天想一起完成什么？</h1>
-                <p className="empty-subtitle">
-                  集代码工程、屏幕识图、文档解析与 Word / Excel / PDF 原生导出于一体的桌面全能 Agent。
-                </p>
-
-                {!binary.found && (
-                  <button
-                    type="button"
-                    className="warning-banner clickable"
-                    onClick={() => setSettingsOpen(true)}
-                  >
-                    <AlertCircle size={15} />
-                    <span>未检测到本地 Claude Code，点击此处打开「设置」指定 claude.exe 路径。</span>
-                  </button>
-                )}
-
-                <div className="quick-grid">
-                  {QUICK_PROMPTS.map((item) => {
-                    const Icon = item.icon;
+              ) : (
+                <div className="message-list">
+                  {activeSession.messages.map((msg, index) => {
+                    const isEditingThis = editingMsgId === msg.id;
                     return (
-                      <button
-                        key={item.label}
-                        type="button"
-                        className="quick-card"
-                        onClick={() => {
-                          if (item.prompt === '__ACTION_REGION_SNIP__') {
-                            void handleCaptureScreen();
-                          } else {
-                            void handleSend(item.prompt);
-                          }
-                        }}
-                      >
-                        <div className="quick-card-head">
-                          <span className="quick-card-icon">
-                            <Icon size={15} />
-                          </span>
-                          <span className="quick-card-title">{item.label}</span>
-                        </div>
-                        <span className="quick-card-desc">{item.desc}</span>
-                      </button>
+                      <MessageItem
+                        key={msg.id}
+                        msg={msg}
+                        sessionCwd={messageWorkspace(activeSession, msg, index)}
+                        isCurrentRunning={isCurrentRunning}
+                        isFindMatch={findMatchMsgIdSet.has(msg.id)}
+                        isFindCurrent={currentFindMsgId === msg.id}
+                        isEditingThis={isEditingThis}
+                        editingText={isEditingThis ? editingMsgText : ''}
+                        isCopied={copiedMsgId === msg.id}
+                        isDocxExported={exportedTag === `${msg.id}-docx`}
+                        isPdfExported={exportedTag === `${msg.id}-pdf`}
+                        onStartEdit={handleStartEditUserMessage}
+                        onChangeEditText={setEditingMsgText}
+                        onCancelEdit={handleCancelEditUserMessage}
+                        onCommitEdit={handleCommitEditUserMessage}
+                        onOpenLightbox={openImageLightbox}
+                        onCopyReply={handleCopyReply}
+                        onExportReply={handleExportReply}
+                        onRetryAssistant={handleRetryAssistantMessage}
+                      />
                     );
                   })}
                 </div>
-              </div>
-            ) : (
-              <div className="message-list">
-                {activeSession.messages.map((msg) => {
-                  const isFindMatch = findMatchMsgIds.includes(msg.id);
-                  const isFindCurrent = currentFindMsgId === msg.id;
-                  const matchCls = isFindCurrent
-                    ? 'is-find-current'
-                    : isFindMatch
-                    ? 'is-find-match'
-                    : '';
+              )}
+            </div>
+          </main>
 
-                  if (msg.role === 'user') {
-                    const msgAtts = msg.attachments || [];
-                    const isEditingThis = editingMsgId === msg.id;
-                    return (
-                      <div
-                        key={msg.id}
-                        data-msg-id={msg.id}
-                        className={`msg-row user-row ${matchCls}`}
-                      >
-                        {!isCurrentRunning && !isEditingThis && (
-                          <button
-                            type="button"
-                            className="user-edit-btn"
-                            title="编辑此条提问并重新发送"
-                            onClick={() => {
-                              setEditingMsgId(msg.id);
-                              setEditingMsgText(msg.text || '');
-                            }}
-                          >
-                            <Pencil size={12} />
-                          </button>
-                        )}
-                        <div className={`user-bubble ${isEditingThis ? 'is-editing' : ''}`}>
-                          {msg.quote && (
-                            <div className="msg-quote-block" title={msg.quote}>
-                              <CornerDownRight size={12} className="msg-quote-icon" />
-                              <span className="msg-quote-text">{msg.quote}</span>
-                            </div>
-                          )}
-                          {msgAtts.length > 0 && (
-                            <div className="msg-attachments">
-                              {msgAtts.map((att) =>
-                                att.kind === 'image' && att.thumbnailDataUrl ? (
-                                  <button
-                                    key={att.id}
-                                    type="button"
-                                    className="msg-attach-thumb"
-                                    title={`点击放大预览：${att.name}`}
-                                    onClick={() => openImageLightbox(att)}
-                                  >
-                                    <img src={att.thumbnailDataUrl} alt={att.name} />
-                                  </button>
-                                ) : (
-                                  <button
-                                    key={att.id}
-                                    type="button"
-                                    className="msg-attach-chip"
-                                    title={`打开：${att.path}`}
-                                    onClick={() => window.desktopAPI.openPath(att.path)}
-                                  >
-                                    {att.kind === 'folder' ? (
-                                      <Folder size={13} />
-                                    ) : att.kind === 'image' ? (
-                                      <ImageIcon size={13} />
-                                    ) : (
-                                      <File size={13} />
-                                    )}
-                                    <span className="attach-chip-name">{att.name}</span>
-                                  </button>
-                                )
-                              )}
-                            </div>
-                          )}
-                          {isEditingThis ? (
-                            <div className="user-edit-box">
-                              <textarea
-                                className="user-edit-textarea"
-                                rows={3}
-                                autoFocus
-                                value={editingMsgText}
-                                onChange={(e) => setEditingMsgText(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Escape') {
-                                    setEditingMsgId(null);
-                                  } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-                                    e.preventDefault();
-                                    handleCommitEditUserMessage(msg);
-                                  }
-                                }}
-                              />
-                              <div className="user-edit-actions">
-                                <button
-                                  type="button"
-                                  className="btn-secondary btn-xs"
-                                  onClick={() => setEditingMsgId(null)}
-                                >
-                                  取消
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn-primary btn-xs"
-                                  onClick={() => handleCommitEditUserMessage(msg)}
-                                >
-                                  保存并重发
-                                </button>
-                              </div>
-                            </div>
-                          ) : (
-                            msg.text && <div className="user-bubble-text">{msg.text}</div>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  }
-
-                  const blocks = msg.blocks || [];
-                  const isStreaming = msg.status === 'streaming';
-                  const fullReplyText = blocks
-                    .filter(
-                      (b): b is Extract<typeof b, { type: 'text' }> =>
-                        b.type === 'text' && Boolean(b.text.trim())
-                    )
-                    .map((b) => b.text.trim())
-                    .join('\n\n');
-                  const tokenSummary = formatTokens(msg.meta?.inputTokens, msg.meta?.outputTokens);
-                  const showFooter =
-                    !isStreaming &&
-                    Boolean(
-                      fullReplyText ||
-                        msg.status === 'error' ||
-                        msg.status === 'aborted' ||
-                        msg.meta?.durationMs ||
-                        msg.meta?.costUsd ||
-                        msg.meta?.model
-                    );
-
-                  return (
-                    <div
-                      key={msg.id}
-                      data-msg-id={msg.id}
-                      className={`msg-row assistant-row ${matchCls}`}
-                    >
-                      <div className="assistant-avatar">
-                        <BrandLogo size={26} radius={7} />
-                      </div>
-                      <div className="assistant-content">
-                        {blocks.length === 0 && isStreaming && (
-                          <div className="streaming-placeholder">
-                            <Loader2 size={14} className="spin" />
-                            <span>Claude 正在启动并思考…</span>
-                          </div>
-                        )}
-
-                        {blocks.map((block) => {
-                          if (block.type === 'thinking') {
-                            return <ThinkingCard key={block.key} block={block} />;
-                          }
-                          if (block.type === 'tool_use') {
-                            return <ToolCallCard key={block.key} block={block} />;
-                          }
-                          if (block.type === 'text' && block.text) {
-                            return <MarkdownView key={block.key} content={block.text} />;
-                          }
-                          return null;
-                        })}
-
-                        {msg.status === 'aborted' && (
-                          <div className="status-note">已手动停止生成</div>
-                        )}
-
-                        {msg.status === 'error' && (
-                          <div className="error-box">
-                            <AlertCircle size={15} />
-                            <div className="error-body">
-                              <div className="error-title">
-                                {msg.resumeFailed ? '历史上下文续接失败' : '执行出错'}
-                              </div>
-                              <pre className="error-text">{msg.error || msg.stderr}</pre>
-                              {msg.resumeFailed && !isCurrentRunning && (
-                                <button
-                                  type="button"
-                                  className="error-retry-btn"
-                                  onClick={() => handleRetryAssistantMessage(msg.id)}
-                                >
-                                  <RotateCcw size={12} />
-                                  <span>用保留历史重建会话并重试</span>
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        )}
-
-                        {showFooter && (
-                          <div className="msg-footer">
-                            {fullReplyText && (
-                              <>
-                                <button
-                                  type="button"
-                                  className="msg-copy-btn"
-                                  onClick={() => handleCopyReply(msg.id, fullReplyText)}
-                                  title="复制整条回复"
-                                >
-                                  {copiedMsgId === msg.id ? <Check size={12} /> : <Copy size={12} />}
-                                  <span>{copiedMsgId === msg.id ? '已复制' : '复制'}</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  className="msg-copy-btn"
-                                  onClick={() => void handleExportReply(msg.id, 'docx', fullReplyText)}
-                                  title="零 Token 本地直接导出本条回复为桌面 Word (.docx)"
-                                >
-                                  {exportedTag === `${msg.id}-docx` ? (
-                                    <Check size={12} />
-                                  ) : (
-                                    <FileText size={12} />
-                                  )}
-                                  <span>{exportedTag === `${msg.id}-docx` ? '已导出' : 'Word'}</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  className="msg-copy-btn"
-                                  onClick={() => void handleExportReply(msg.id, 'pdf', fullReplyText)}
-                                  title="零 Token 本地直接导出本条回复为桌面 A4 PDF"
-                                >
-                                  {exportedTag === `${msg.id}-pdf` ? (
-                                    <Check size={12} />
-                                  ) : (
-                                    <FileDown size={12} />
-                                  )}
-                                  <span>{exportedTag === `${msg.id}-pdf` ? '已导出' : 'PDF'}</span>
-                                </button>
-                              </>
-                            )}
-                            {!isCurrentRunning && (
-                              <button
-                                type="button"
-                                className="msg-copy-btn"
-                                onClick={() => handleRetryAssistantMessage(msg.id)}
-                                title="重新生成此轮回复"
-                              >
-                                <RotateCcw size={12} />
-                                <span>重试</span>
-                              </button>
-                            )}
-                            {msg.meta?.model && <span>{msg.meta.model}</span>}
-                            {msg.meta?.durationMs && (
-                              <span>{formatDuration(msg.meta.durationMs)}</span>
-                            )}
-                            {tokenSummary && <span>{tokenSummary}</span>}
-                            {msg.meta?.cacheHitRate !== undefined && (
-                              <span
-                                className={`cache-hit-badge ${
-                                  msg.meta.cacheHitRate >= 50 ? 'is-good' : ''
-                                }`}
-                                title={`本轮提示词缓存命中率 ${msg.meta.cacheHitRate}%（命中 ${
-                                  msg.meta.cacheReadTokens?.toLocaleString() || 0
-                                } tokens）`}
-                              >
-                                缓存 {msg.meta.cacheHitRate}%
-                              </span>
-                            )}
-                            {msg.meta?.costUsd !== undefined && msg.meta.costUsd > 0 && (
-                              <span>{formatCost(msg.meta.costUsd)}</span>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </main>
-
-        {showScrollBottom && (
-          <button
-            type="button"
-            className="scroll-bottom-btn"
-            onClick={scrollToBottom}
-            title="回到底部"
-          >
-            <ArrowDown size={15} />
-          </button>
-        )}
+          {showScrollBottom && (
+            <button
+              type="button"
+              className="scroll-bottom-btn"
+              onClick={scrollToBottom}
+              title="回到底部"
+            >
+              <ArrowDown size={15} />
+            </button>
+          )}
+        </div>
 
         {/* Antigravity-style Floating Composer */}
         <footer className="composer-wrap">
@@ -3355,8 +3684,8 @@ export function App() {
 
             {showSlashPalette && (
               <div className="slash-palette">
-                <div className="slash-palette-head">快捷 Agent 指令（↑↓ 选择 · Enter 执行）</div>
-                <div className="slash-palette-list">
+                <div className="slash-palette-head">快捷 Agent 指令（↑↓ 选择 · Enter 执行 · Esc 关闭面板）</div>
+                <div className="slash-palette-list" ref={slashListRef}>
                   {matchingSlashCommands.map((item, idx) => (
                     <button
                       key={item.cmd}
@@ -3427,7 +3756,7 @@ export function App() {
                   type="button"
                   className="composer-vision-switch-btn"
                   onClick={() =>
-                    setSessions((prev) =>
+                    updateSessions((prev) =>
                       prev.map((s) =>
                         s.id === activeSession.id ? { ...s, model: 'deepseek-flash[1m]' } : s
                       )
@@ -3528,7 +3857,7 @@ export function App() {
                   if (e.key === 'Escape') {
                     e.preventDefault();
                     setSlashMenuOpen(false);
-                    if (input.trim().startsWith('/')) setInput('');
+                    setDismissedSlashInput(input);
                     return;
                   }
                   if (e.key === 'Enter' && !e.shiftKey) {
@@ -3577,7 +3906,10 @@ export function App() {
                 <button
                   type="button"
                   className={`attach-trigger-btn slash-trigger-btn ${slashMenuOpen ? 'is-active' : ''}`}
-                  onClick={() => setSlashMenuOpen((v) => !v)}
+                  onClick={() => {
+                    setDismissedSlashInput(null);
+                    setSlashMenuOpen((v) => !v);
+                  }}
                   title="打开 / 快捷指令面板"
                 >
                   <span className="slash-glyph">/</span>
@@ -3589,7 +3921,7 @@ export function App() {
                   type="button"
                   className={`mode-pill ${
                     !isCurrentCwdTrusted && activeSession.permissionMode === 'bypassPermissions'
-                      ? 'mode-edit'
+                      ? 'mode-edits'
                       : currentModeObj.badgeClass
                   }`}
                   onClick={handleCyclePermissionMode}

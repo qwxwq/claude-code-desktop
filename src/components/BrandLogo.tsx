@@ -26,7 +26,7 @@ const SUNBURST_RAYS = [
   'M 346.09 193.60 L 379.68 158.45 A 7.80 7.80 0 0 0 368.27 147.81 L 335.55 183.78 Z',
 ];
 
-export const BrandLogo: React.FC<BrandLogoProps> = ({ size = 24, className }) => {
+export const BrandLogo: React.FC<BrandLogoProps> = React.memo(({ size = 24, radius, className }) => {
   const rawId = useId().replace(/:/g, '');
   const id = (name: string) => `${name}-${rawId}`;
   const showDetailFrame = size >= 36;
@@ -38,6 +38,7 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({ size = 24, className }) =>
       width={size}
       height={size}
       className={className}
+      style={radius ? { borderRadius: radius } : undefined}
       aria-hidden="true"
     >
       <defs>
@@ -144,4 +145,6 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({ size = 24, className }) =>
       </g>
     </svg>
   );
-};
+});
+
+BrandLogo.displayName = 'BrandLogo';

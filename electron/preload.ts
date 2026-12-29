@@ -41,8 +41,10 @@ const api: DesktopAPI = {
     ipcRenderer.invoke('attachments:readImageDataUrl', imagePath),
   resolveRealPaths: (paths: string[]) =>
     ipcRenderer.invoke('shell:resolveRealPaths', paths),
-  openPath: (targetPath: string) => ipcRenderer.invoke('shell:openPath', targetPath),
-  showItemInFolder: (targetPath: string) => ipcRenderer.invoke('shell:showItemInFolder', targetPath),
+  openPath: (targetPath: string, baseCwd?: string) =>
+    ipcRenderer.invoke('shell:openPath', targetPath, baseCwd),
+  showItemInFolder: (targetPath: string, baseCwd?: string) =>
+    ipcRenderer.invoke('shell:showItemInFolder', targetPath, baseCwd),
   openFolderInExplorer: (folderPath: string) => ipcRenderer.invoke('shell:openFolder', folderPath),
   openExternal: (url: string) => ipcRenderer.invoke('shell:openExternal', url),
   getAlwaysOnTop: () => ipcRenderer.invoke('window:getAlwaysOnTop'),

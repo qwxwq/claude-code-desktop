@@ -38,6 +38,7 @@ export interface AppSettings {
   customSystemPrompt?: string;
   notifyOnComplete?: boolean;
   minimizeToTray?: boolean;
+  enableGlobalShortcuts?: boolean;
   recentWorkspaces?: string[];
   favoriteWorkspaces?: string[];
   trustedWorkspaces?: string[];
@@ -141,7 +142,9 @@ export interface Session {
   pinned?: boolean;
   ephemeral?: boolean;
   draftText?: string;
+  draftQuote?: string;
   draftAttachments?: AttachmentItem[];
+  lastCliTotalCostUsd?: number;
 }
 
 export interface ClaudeBinaryInfo {
@@ -299,8 +302,8 @@ export interface DesktopAPI {
   setActiveSessionContext: (ctx: { sessionId: string; ephemeral: boolean }) => void;
   readImageDataUrl: (imagePath: string) => Promise<string | null>;
   resolveRealPaths: (paths: string[]) => Promise<Record<string, string>>;
-  openPath: (targetPath: string) => Promise<void>;
-  showItemInFolder: (targetPath: string) => Promise<void>;
+  openPath: (targetPath: string, baseCwd?: string) => Promise<void>;
+  showItemInFolder: (targetPath: string, baseCwd?: string) => Promise<void>;
   openFolderInExplorer: (folderPath: string) => Promise<void>;
   openExternal: (url: string) => Promise<void>;
   getAlwaysOnTop: () => Promise<boolean>;
@@ -308,7 +311,7 @@ export interface DesktopAPI {
   exportSessionMarkdown: (payload: {
     title: string;
     markdown: string;
-  }) => Promise<{ ok: boolean; path?: string }>;
+  }) => Promise<{ ok: boolean; path?: string; error?: string }>;
   exportReplyDocx: (payload: {
     title: string;
     markdown: string;

@@ -20,6 +20,7 @@ interface WarmOverlayEntry {
 }
 
 let snipInProgress = false;
+let overlaysDirty = false;
 let warmOverlays = new Map<string, WarmOverlayEntry>();
 let displayListenersRegistered = false;
 let warmInFlight: Promise<void> | null = null;
@@ -497,24 +498,38 @@ function registerDisplayListenersOnce(): void {
   if (displayListenersRegistered) return;
   displayListenersRegistered = true;
   const invalidate = () => {
-    if (!snipInProgress) {
-      destroyWarmSnipperOverlays();
-      void prewarmSnipper();
+    if (snipInProgress) {
+      overlaysDirty = true;
+      return;
     }
+    overlaysDirty = false;
+    destroyWarmSnipperOverlays();
+    void prewarmSnipper();
   };
   screen.on('display-added', invalidate);
   screen.on('display-removed', invalidate);
   screen.on('display-metrics-changed', invalidate);
 }
 
+function sameDisplayMetrics(a: Display, b: Display): boolean {
+  return (
+    a.scaleFactor === b.scaleFactor &&
+    a.bounds.x === b.bounds.x &&
+    a.bounds.y === b.bounds.y &&
+    a.bounds.width === b.bounds.width &&
+    a.bounds.height === b.bounds.height
+  );
+}
+
 export async function prewarmSnipper(): Promise<void> {
   registerDisplayListenersOnce();
   const displays = screen.getAllDisplays();
   const allWarmAndValid =
+    !overlaysDirty &&
     warmOverlays.size === displays.length &&
     displays.every((d) => {
       const e = warmOverlays.get(String(d.id));
-      return Boolean(e && !e.win.isDestroyed());
+      return Boolean(e && !e.win.isDestroyed() && sameDisplayMetrics(e.display, d));
     });
   if (allWarmAndValid) {
     await Promise.all([...warmOverlays.values()].map((e) => e.ready));
@@ -527,6 +542,7 @@ export async function prewarmSnipper(): Promise<void> {
   }
 
   warmInFlight = (async () => {
+    overlaysDirty = false;
     destroyWarmSnipperOverlays();
     const htmlPath = ensureSnipperHtmlFile();
     const preloadPath = path.join(__dirname, 'snipper-preload.cjs');
@@ -546,6 +562,7 @@ export async function prewarmSnipper(): Promise<void> {
         movable: false,
         minimizable: false,
         maximizable: false,
+        closable: false,
         fullscreenable: false,
         skipTaskbar: true,
         hasShadow: false,
@@ -556,8 +573,14 @@ export async function prewarmSnipper(): Promise<void> {
           preload: preloadPath,
           contextIsolation: true,
           nodeIntegration: false,
-          sandbox: false,
+          sandbox: true,
         },
+      });
+      ov.on('close', (ev) => {
+        ev.preventDefault();
+        if (snipInProgress) {
+          ipcMain.emit('snip:cancel');
+        }
       });
       ov.setAlwaysOnTop(true, 'screen-saver');
       ov.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
@@ -617,8 +640,12 @@ async function captureRectWithFallback(
       types: ['screen'],
       thumbnailSize: { width: pw, height: ph },
     });
+    const allDisplays = screen.getAllDisplays();
+    const dispIdx = allDisplays.findIndex((d) => d.id === display.id);
     const matched =
-      sources.find((s) => s.display_id === String(display.id)) || sources[0];
+      sources.find((s) => s.display_id === String(display.id)) ||
+      (dispIdx >= 0 ? sources[dispIdx] : undefined) ||
+      sources[0];
     if (!matched || matched.thumbnail.isEmpty()) return false;
 
     const imgSize = matched.thumbnail.getSize();
@@ -694,27 +721,50 @@ export async function captureRegionSnip(
         scaleFactor: entry.display.scaleFactor || 1,
       });
       entry.win.show();
+      // Re-apply bounds after show() so Windows mixed-DPI secondary monitors scale accurately
+      entry.win.setBounds(entry.display.bounds);
       if (idStr === cursorDisplayId) {
         entry.win.focus();
       }
     }
 
-    // 4. Wait for user rectangular confirmation or cancellation
+    // 4. Wait for user rectangular confirmation, cancellation, or unexpected overlay loss
     const picked = await new Promise<SnipConfirmPayload | null>((resolve) => {
       let settled = false;
+      const cleanups: Array<() => void> = [];
       const done = (payload: SnipConfirmPayload | null) => {
         if (settled) return;
         settled = true;
         ipcMain.removeListener('snip:confirm', onConfirm);
         ipcMain.removeListener('snip:cancel', onCancel);
+        for (const fn of cleanups) fn();
         resolve(payload);
       };
 
       const onConfirm = (_ev: Electron.IpcMainEvent, payload: SnipConfirmPayload) => done(payload);
       const onCancel = () => done(null);
+      const onUnexpectedLoss = () => {
+        overlaysDirty = true;
+        done(null);
+      };
 
       ipcMain.on('snip:confirm', onConfirm);
       ipcMain.on('snip:cancel', onCancel);
+      for (const [, entry] of warmOverlays) {
+        if (entry.win.isDestroyed()) continue;
+        const winRef = entry.win;
+        const wcRef = winRef.webContents;
+        winRef.once('closed', onUnexpectedLoss);
+        wcRef.once('render-process-gone', onUnexpectedLoss);
+        cleanups.push(() => {
+          if (!winRef.isDestroyed()) {
+            winRef.removeListener('closed', onUnexpectedLoss);
+          }
+          if (!wcRef.isDestroyed()) {
+            wcRef.removeListener('render-process-gone', onUnexpectedLoss);
+          }
+        });
+      }
     });
 
     // 5. Hide overlays immediately
@@ -816,5 +866,10 @@ export async function captureRegionSnip(
     restoreMainWindow();
     snipInProgress = false;
     return null;
+  } finally {
+    if (overlaysDirty && !snipInProgress) {
+      destroyWarmSnipperOverlays();
+      void prewarmSnipper();
+    }
   }
 }

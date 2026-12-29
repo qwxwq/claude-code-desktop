@@ -1,6 +1,21 @@
+// CRITICAL: StdioServerTransport reserves process.stdout exclusively for JSON-RPC 2.0 frames.
+// Redirect all console output (e.g. pdf.js font/xref warnings) to stderr before loading dependencies.
+const redirectConsoleToStderr = (...args: unknown[]) => {
+  try {
+    process.stderr.write(`${args.map((a) => (typeof a === 'string' ? a : String(a))).join(' ')}\n`);
+  } catch {
+    // ignore stderr write failures
+  }
+};
+console.log = redirectConsoleToStderr;
+console.info = redirectConsoleToStderr;
+console.warn = redirectConsoleToStderr;
+console.debug = redirectConsoleToStderr;
+
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,26 +26,36 @@ import JSZip from 'jszip';
 import {
   cleanPath,
   decodeXmlEntities,
+  escapeXml,
   exportDocxFile,
   exportExcelFile,
   exportPdfFile,
   exportPptxFile,
   getDesktopDir,
   getUniqueFilePath,
+  publishExclusiveFile,
   resolveExportDestPath,
+  terminateToolProcess,
 } from './docExport';
-// Import internal lib directly to avoid pdf-parse v1's test-file quirk when bundled
+// Require pdf.js v2.0.550 directly: avoids Node 22+/Electron 35 global PDFJS crash in v1.10.100
+// AND avoids bundling 4 redundant pdf.js/worker copies (~13 MB saved in mcp-server.cjs).
+interface PdfJsPage {
+  getTextContent(): Promise<{ items: Array<{ str: string; transform: number[] }> }>;
+}
+interface PdfJsDocument {
+  numPages: number;
+  getPage(pageNumber: number): Promise<PdfJsPage>;
+  destroy?: () => Promise<void> | void;
+}
+interface PdfJsModule {
+  disableWorker: boolean;
+  getDocument(src: { data: Uint8Array; disableFontFace?: boolean }): {
+    promise?: Promise<PdfJsDocument>;
+  } & PromiseLike<PdfJsDocument>;
+}
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const pdfParse: (
-  data: Uint8Array,
-  options: {
-    max: number;
-    pagerender(page: {
-      pageNumber: number;
-      getTextContent(): Promise<{ items: { str: string; transform: number[] }[] }>;
-    }): Promise<string>;
-  }
-) => Promise<{ numpages: number }> = require('pdf-parse/lib/pdf-parse.js');
+const PDFJS: PdfJsModule = require('pdf-parse/lib/pdf.js/v2.0.550/build/pdf.js');
+PDFJS.disableWorker = true;
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif', '.tif', '.tiff']);
 
@@ -41,6 +66,100 @@ interface McpRichResult {
   text: string;
   image?: { data: string; mimeType: string };
   isError?: boolean;
+}
+
+interface AsyncProcResult {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+  error?: Error;
+  timedOut?: boolean;
+}
+
+function runProcessAsync(
+  command: string,
+  args: string[],
+  opts: {
+    timeoutMs: number;
+    env?: NodeJS.ProcessEnv;
+    input?: string;
+    maxBufferBytes?: number;
+  }
+): Promise<AsyncProcResult> {
+  const maxBytes = opts.maxBufferBytes ?? 32 * 1024 * 1024;
+  return new Promise((resolve) => {
+    let settled = false;
+    let timedOut = false;
+    let outBytes = 0;
+    let errBytes = 0;
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+
+    const child = spawn(command, args, {
+      windowsHide: true,
+      env: opts.env || process.env,
+      stdio: [opts.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    });
+
+    let failure: Error | undefined;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    const finish = (status: number | null, error?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (deadline) clearTimeout(deadline);
+      failure ??= error;
+      resolve({
+        status: failure ? null : status,
+        stdout: Buffer.concat(outChunks).toString('utf-8'),
+        stderr: Buffer.concat(errChunks).toString('utf-8'),
+        error: failure,
+        timedOut,
+      });
+    };
+
+    const stop = (err: Error) => {
+      if (failure || settled) return;
+      failure = err;
+      clearTimeout(timer);
+      // Prefer close so temporary files have been released. Bound the wait if
+      // a descendant holds open a pipe after the tool exits.
+      deadline = setTimeout(() => finish(null), 2000);
+      terminateToolProcess(child);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      stop(new Error('子进程执行超时'));
+    }, opts.timeoutMs);
+    child.on('error', (err) => finish(null, err));
+    child.on('close', (code) => finish(code));
+    child.stdout?.on('error', stop);
+    child.stderr?.on('error', stop);
+    if (opts.input !== undefined && child.stdin) {
+      child.stdin.on('error', stop);
+      try {
+        child.stdin.end(opts.input, 'utf-8');
+      } catch (err) {
+        stop(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (settled || failure) return;
+      if (chunk.length > maxBytes - outBytes) return stop(new Error('子进程输出超过缓冲区上限'));
+      outChunks.push(chunk);
+      outBytes += chunk.length;
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (errBytes < maxBytes) {
+        const take = chunk.length <= maxBytes - errBytes ? chunk : chunk.subarray(0, maxBytes - errBytes);
+        errChunks.push(take);
+        errBytes += take.length;
+      }
+    });
+
+  });
 }
 
 function getPythonBinary(): string {
@@ -116,7 +235,7 @@ function formatTempCleanupFailureNote(cleanup: TempCleanupSummary | null): strin
   const detail = cleanup.failed
     .map((f) => `${path.basename(f.path)}（${f.error}）`)
     .join('、');
-  return `注意：以下临时文件因被占用暂未清理：${detail}，将在退出私密会话后重试清理`;
+  return `注意：以下临时文件暂未清理：${detail}`;
 }
 
 function getCapturesDir(): string {
@@ -151,15 +270,16 @@ function readTextSmartEncoding(filePath: string): string {
   }
 }
 
-function buildMcpImagePayload(
+async function buildMcpImagePayload(
   filePath: string,
   maxWidth = 1600,
   tempTracker?: string[]
-): { data: string; mimeType: string } | null {
+): Promise<{ data: string; mimeType: string } | null> {
   let tmpJpg = '';
   try {
     if (!fs.existsSync(filePath)) return null;
     const stat = fs.statSync(filePath);
+    if (!stat.size) return null;
     const ext = path.extname(filePath).toLowerCase();
     const mimeType = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp'
       : ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.gif' ? 'image/gif' : undefined;
@@ -175,6 +295,7 @@ function buildMcpImagePayload(
       tempTracker.push(tmpJpg);
     }
     const psResize = `
+$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 $srcPath = [Environment]::GetEnvironmentVariable('DESKTOP_SRC_IMG')
 $dstPath = [Environment]::GetEnvironmentVariable('DESKTOP_DST_IMG')
@@ -207,17 +328,15 @@ try {
   $img.Dispose()
 }
 `;
-    const proc = spawnSync(
+    const proc = await runProcessAsync(
       'powershell',
       ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psResize],
       {
-        encoding: 'utf-8',
-        timeout: 12000,
-        windowsHide: true,
+        timeoutMs: 12000,
         env: { ...process.env, DESKTOP_SRC_IMG: filePath, DESKTOP_DST_IMG: tmpJpg },
       }
     );
-    if (proc.status === 0 && fs.existsSync(tmpJpg)) {
+    if (proc.status === 0 && fs.existsSync(tmpJpg) && fs.statSync(tmpJpg).size > 0) {
       return { data: fs.readFileSync(tmpJpg).toString('base64'), mimeType: 'image/jpeg' };
     }
     if (stat.size <= 4 * 1024 * 1024 && mimeType) {
@@ -233,12 +352,12 @@ try {
   }
 }
 
-function captureScreenLocal(options: {
+async function captureScreenLocal(options: {
   outputPath?: string;
   saveToDesktop?: boolean;
   allMonitors?: boolean;
   delayMs?: number;
-}): McpRichResult {
+}): Promise<McpRichResult> {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
   let destPath: string;
   if (options.outputPath && options.outputPath.trim()) {
@@ -246,7 +365,7 @@ function captureScreenLocal(options: {
   } else if (options.saveToDesktop) {
     destPath = getUniqueFilePath(path.join(getDesktopDir(), `屏幕截图-${stamp}.png`));
   } else {
-    destPath = path.join(getCapturesDir(), `screen-${stamp}-${Math.random().toString(36).slice(2, 6)}.png`);
+    destPath = path.join(getCapturesDir(), `screen-${stamp}-${randomUUID()}.png`);
   }
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
 
@@ -254,16 +373,28 @@ function captureScreenLocal(options: {
   const useAll = Boolean(options.allMonitors);
 
   const psScript = `
+$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 public class DpiHelper {
   [DllImport("user32.dll")]
+  public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+  [DllImport("user32.dll")]
   public static extern bool SetProcessDPIAware();
+  public static void EnablePerMonitorDpi() {
+    try {
+      if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) {
+        SetProcessDPIAware();
+      }
+    } catch {
+      try { SetProcessDPIAware(); } catch {}
+    }
+  }
 }
 "@
-[DpiHelper]::SetProcessDPIAware() | Out-Null
+[DpiHelper]::EnablePerMonitorDpi()
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 if (${delayMs} -gt 0) { Start-Sleep -Milliseconds ${delayMs} }
@@ -284,7 +415,10 @@ $bmp.Dispose()
 
   const userRequestedFile = Boolean((options.outputPath && options.outputPath.trim()) || options.saveToDesktop);
   const shouldAutoCleanPrivate = isPrivateMcpSession() && !userRequestedFile;
-  const tempTracker: string[] = shouldAutoCleanPrivate ? [destPath] : [];
+  // Two async requests may choose the same output name before either tool writes it.
+  const capturePath = userRequestedFile
+    ? path.join(path.dirname(destPath), `.capture-${randomUUID()}.png`) : destPath;
+  const tempTracker: string[] = userRequestedFile || shouldAutoCleanPrivate ? [capturePath] : [];
   let procStatus: number | null = null;
   let procStdout = '';
   let procStderr = '';
@@ -294,28 +428,28 @@ $bmp.Dispose()
   let cleanup: TempCleanupSummary | null = null;
 
   try {
-    const proc = spawnSync(
+    const proc = await runProcessAsync(
       'powershell',
       ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
       {
-        encoding: 'utf-8',
-        timeout: 20000,
-        windowsHide: true,
-        env: { ...process.env, DESKTOP_CAPTURE_PATH: destPath },
+        timeoutMs: 20000,
+        env: { ...process.env, DESKTOP_CAPTURE_PATH: capturePath },
       }
     );
     procStatus = proc.status;
     procStdout = proc.stdout || '';
-    procStderr = proc.stderr || '';
-    fileExisted = fs.existsSync(destPath);
+    procStderr = proc.error?.message || proc.stderr || '';
+    fileExisted = fs.existsSync(capturePath) && fs.statSync(capturePath).size > 0;
     if (procStatus === 0 && fileExisted) {
+      if (userRequestedFile) destPath = publishExclusiveFile(destPath, capturePath);
       sizeKb = Math.max(1, Math.round(fs.statSync(destPath).size / 1024));
-      image =
-        buildMcpImagePayload(destPath, 1600, shouldAutoCleanPrivate ? tempTracker : undefined) ||
-        undefined;
+      image = (await buildMcpImagePayload(destPath, 1600, tempTracker)) || undefined;
     }
+  } catch (err) {
+    procStatus = null;
+    procStderr = err instanceof Error ? err.message : String(err);
   } finally {
-    if (shouldAutoCleanPrivate) {
+    if (tempTracker.length) {
       cleanup = cleanupPrivateTempFiles(tempTracker);
     }
   }
@@ -338,7 +472,8 @@ $bmp.Dispose()
           ? '临时截图文件已清理。'
           : `${failNote}。`;
     return mcpError(
-      `屏幕截图图像编码/缩放失败，无法返回画面给模型（分辨率：${dims || '未知'}，${sizeKb} KB）。${cleanNote}`
+      `屏幕截图图像编码/缩放失败，无法返回画面给模型（分辨率：${dims || '未知'}，${sizeKb} KB）。${cleanNote}` +
+        (userRequestedFile ? `\n原始截图已保存到 ${destPath}` : '')
     );
   }
 
@@ -355,16 +490,16 @@ $bmp.Dispose()
     };
   }
   return {
-    text: `已截取当前屏幕（已随结果返回原生画面供直接视觉查看）：\n路径：${destPath}\n分辨率：${dims || '未知'}（${sizeKb} KB）`,
+    text: `已截取当前屏幕（已随结果返回原生画面供直接视觉查看）：\n路径：${destPath}\n分辨率：${dims || '未知'}（${sizeKb} KB）${failNote ? `\n${failNote}` : ''}`,
     image,
   };
 }
 
-function readPdfWithPyMuPdf(
+async function readPdfWithPyMuPdf(
   filePath: string,
   startPage = 1,
   endPage = 20
-): string | null {
+): Promise<string | null> {
   if (pyMuPdfAvailable === false) return null;
 
   const pyScript = `
@@ -446,13 +581,11 @@ parts.insert(1, receipt)
 print("\\n".join(parts))
 `;
 
-  const proc = spawnSync(
+  const proc = await runProcessAsync(
     getPythonBinary(),
     ['-c', pyScript, filePath, String(startPage), String(endPage)],
     {
-      encoding: 'utf-8',
-      timeout: 45000,
-      windowsHide: true,
+      timeoutMs: 45000,
       env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
     }
   );
@@ -471,19 +604,14 @@ print("\\n".join(parts))
 }
 
 function stripHtmlTags(html: string): string {
-  return html
+  return decodeXmlEntities(html
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
     .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
     .replace(/<svg[\s\S]*?<\/svg>/gi, ' ')
     .replace(/<(br|p|div|li|tr|h[1-6])[^>]*>/gi, '\n')
     .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, ' '))
     .split('\n')
     .map((l) => l.replace(/\s+/g, ' ').trim())
     .filter(Boolean)
@@ -499,28 +627,40 @@ function htmlDocxToReadableText(html: string): {
   let tableCount = 0;
   const truncatedTables: string[] = [];
 
-  const withTables = html.replace(/<table[\s\S]*?<\/table>/gi, (tableHtml) => {
-    tableCount += 1;
-    const rows = [...tableHtml.matchAll(/<tr[\s\S]*?<\/tr>/gi)];
-    const lines: string[] = [`\n[表格 ${tableCount} · 共 ${rows.length} 行]`];
-    for (const rowMatch of rows.slice(0, MAX_WORD_TABLE_ROWS)) {
-      const cells = [...rowMatch[0].matchAll(/<(?:td|th)[^>]*>([\s\S]*?)<\/(?:td|th)>/gi)].map((c) =>
-        stripHtmlTags(c[1]).replace(/\n+/g, ' ').trim()
-      );
-      if (cells.some(Boolean)) {
-        lines.push(cells.join(' | '));
+  // Assign numbers in reading order. Finish nested tables before their parent,
+  // escaping the rendered text so the next pass cannot parse cell text as HTML.
+  const stack = [{ id: 0, html: '' }];
+  let offset = 0;
+  for (const tag of html.matchAll(/<\/?table\b[^>]*>/gi)) {
+    const frame = stack[stack.length - 1];
+    frame.html += html.slice(offset, tag.index);
+    offset = tag.index + tag[0].length;
+    if (tag[0][1] !== '/') {
+      stack.push({ id: ++tableCount, html: '' });
+    } else if (stack.length > 1) {
+      stack.pop();
+      const rows = [...frame.html.matchAll(/<tr\b[\s\S]*?<\/tr>/gi)];
+      const lines: string[] = [`\n[表格 ${frame.id} · 共 ${rows.length} 行]`];
+      for (const rowMatch of rows.slice(0, MAX_WORD_TABLE_ROWS)) {
+        const cells = [...rowMatch[0].matchAll(/<(?:td|th)[^>]*>([\s\S]*?)<\/(?:td|th)>/gi)].map((c) =>
+          stripHtmlTags(c[1]).replace(/\n+/g, ' ').trim()
+        );
+        if (cells.some(Boolean)) {
+          lines.push(cells.join(' | '));
+        }
       }
+      if (rows.length > MAX_WORD_TABLE_ROWS) {
+        truncatedTables.push(`表格${frame.id}(仅读前${MAX_WORD_TABLE_ROWS}/${rows.length}行)`);
+        lines.push(`... [表格截断：本表共 ${rows.length} 行，仅展示前 ${MAX_WORD_TABLE_ROWS} 行]`);
+      }
+      stack[stack.length - 1].html += escapeXml(`\n${lines.join('\n')}\n`);
     }
-    if (rows.length > MAX_WORD_TABLE_ROWS) {
-      truncatedTables.push(`表格${tableCount}(仅读前${MAX_WORD_TABLE_ROWS}/${rows.length}行)`);
-      lines.push(`... [表格截断：本表共 ${rows.length} 行，仅展示前 ${MAX_WORD_TABLE_ROWS} 行]`);
-    }
-    return `\n${lines.join('\n')}\n`;
-  });
+  }
+  const withTables = stack.map(frame => frame.html).join('') + html.slice(offset);
 
   const withHeadings = withTables.replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, lvl, inner) => {
     const hashes = '#'.repeat(Math.min(4, Number(lvl) || 2));
-    return `\n${hashes} ${stripHtmlTags(inner).replace(/\n+/g, ' ').trim()}\n`;
+    return `\n${hashes} ${escapeXml(stripHtmlTags(inner).replace(/\n+/g, ' ').trim())}\n`;
   });
 
   return { text: stripHtmlTags(withHeadings).trim(), tableCount, truncatedTables };
@@ -720,7 +860,7 @@ async function readDocumentLocal(
   if (IMAGE_EXTS.has(ext)) {
     // Only the generated preview is temporary. Never add the source file to the cleanup list.
     const previews = isPrivateMcpSession() ? [] as string[] : undefined;
-    const image = buildMcpImagePayload(target, 1600, previews);
+    const image = await buildMcpImagePayload(target, 1600, previews);
     const cleanupNote = previews?.length ? formatTempCleanupFailureNote(cleanupPrivateTempFiles(previews)) : '';
     const suffix = cleanupNote ? `\n${cleanupNote}` : '';
     if (!image) {
@@ -737,18 +877,28 @@ async function readDocumentLocal(
   if (ext === '.pdf') {
     const first = Math.max(1, Math.floor(startPage));
     const last = Math.max(first, Math.floor(endPage));
-    const pymupdfText = readPdfWithPyMuPdf(target, first, last);
+    const pymupdfText = await readPdfWithPyMuPdf(target, first, last);
     if (pymupdfText) {
       return { text: truncateText(pymupdfText, maxChars) };
     }
+    let doc: PdfJsDocument | null = null;
     try {
-      // pdf-parse v1 can misread an offset Node Buffer. Give PDF.js an owned byte array.
-      // The library silently swallows page errors, so check exactly which pages were rendered.
+      // Give PDF.js an owned byte array and verify every requested page explicitly.
       const pages = new Map<number, string>();
-      const { numpages } = await pdfParse(new Uint8Array(fs.readFileSync(target)), {
-        max: last,
-        async pagerender(page) {
-          if (page.pageNumber < first || page.pageNumber > last) return '';
+      const task = PDFJS.getDocument({
+        data: new Uint8Array(fs.readFileSync(target)),
+        disableFontFace: true,
+      });
+      doc = await (task.promise || task);
+      const numpages = doc.numPages;
+      const heading = `PDF 文件：${path.basename(target)}（共 ${numpages} 页）`;
+      if (first > numpages) {
+        return mcpError(`${heading}\n[读取回执] 请求第 ${first} 页超出总页数，无内容返回。`);
+      }
+      const end = Math.min(last, numpages);
+      for (let p = first; p <= end; p++) {
+        try {
+          const page = await doc.getPage(p);
           const { items } = await page.getTextContent();
           let y: number | undefined;
           let text = '';
@@ -757,15 +907,11 @@ async function readDocumentLocal(
             text += item.str;
             y = item.transform[5];
           }
-          pages.set(page.pageNumber, text.trim());
-          return '';
-        },
-      });
-      const heading = `PDF 文件：${path.basename(target)}（共 ${numpages} 页）`;
-      if (first > numpages) {
-        return mcpError(`${heading}\n[读取回执] 请求第 ${first} 页超出总页数，无内容返回。`);
+          pages.set(p, text.trim());
+        } catch {
+          // leave page missing so fallback receipt flags it explicitly
+        }
       }
-      const end = Math.min(last, numpages);
       const parts = [heading, `[读取回执] 降级读取第 ${first}–${end} 页，仅提取文本，未执行 OCR。`];
       const missing: number[] = [];
       for (let page = first; page <= end; page++) {
@@ -778,6 +924,12 @@ async function readDocumentLocal(
       return missing.length === end - first + 1 ? mcpError(text) : { text };
     } catch (err) {
       return mcpError(`读取 PDF 失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      try {
+        await doc?.destroy?.();
+      } catch {
+        // ignore destroy error
+      }
     }
   }
 
@@ -929,11 +1081,12 @@ async function readDocumentLocal(
   }
 }
 
-function readClipboardLocal(): McpRichResult {
+async function readClipboardLocal(): Promise<McpRichResult> {
   const uniqueTag = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const clipImgPath = path.join(getCapturesDir(), `clipboard-${uniqueTag}.png`);
 
   const psScript = `
+$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -974,13 +1127,11 @@ Write-Output "KIND:EMPTY"
   let cleanup: TempCleanupSummary | null = null;
 
   try {
-    const proc = spawnSync(
+    const proc = await runProcessAsync(
       'powershell',
       ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
       {
-        encoding: 'utf-8',
-        timeout: 8000,
-        windowsHide: true,
+        timeoutMs: 8000,
         env: { ...process.env, DESKTOP_CLIP_IMG: clipImgPath },
       }
     );
@@ -993,7 +1144,7 @@ Write-Output "KIND:EMPTY"
       isImageClip = true;
       dims = procStdout.slice('KIND:IMAGE\n'.length).trim();
       image =
-        buildMcpImagePayload(clipImgPath, 1600, shouldAutoCleanPrivate ? tempTracker : undefined) ||
+        (await buildMcpImagePayload(clipImgPath, 1600, shouldAutoCleanPrivate ? tempTracker : undefined)) ||
         undefined;
     }
   } finally {
@@ -1051,22 +1202,23 @@ Write-Output "KIND:EMPTY"
       image,
     };
   }
-  return { text: '(剪贴板当前为空)' };
+  if (procStdout.trim() === 'KIND:EMPTY') return { text: '(剪贴板当前为空)' };
+  return mcpError(procStdout.startsWith('KIND:IMAGE') ? '剪贴板图片未能保存，无法返回画面。' : '剪贴板读取未返回有效结果。');
 }
 
-function writeClipboardLocal(text: string): McpRichResult {
-  const proc = spawnSync(
+async function writeClipboardLocal(text: string): Promise<McpRichResult> {
+  const proc = await runProcessAsync(
     'powershell',
     [
       '-NoProfile',
       '-STA',
       '-Command',
-      '[Console]::InputEncoding = [System.Text.Encoding]::UTF8; $t = [Console]::In.ReadToEnd(); Set-Clipboard -Value $t',
+      '[Console]::InputEncoding = [System.Text.Encoding]::UTF8; $t = [Console]::In.ReadToEnd(); Set-Clipboard -Value $t -ErrorAction Stop',
     ],
-    { input: text, encoding: 'utf-8', timeout: 5000, windowsHide: true }
+    { input: text, timeoutMs: 5000 }
   );
   if (proc.status !== 0) {
-    return mcpError(`写入剪贴板失败：${(proc.stderr || '').trim()}`);
+    return mcpError(`写入剪贴板失败：${(proc.error?.message || proc.stderr || '没有成功回执').trim()}`);
   }
   return { text: `已将 ${text.length} 字符写入剪贴板。` };
 }
@@ -1137,7 +1289,7 @@ server.registerTool(
   },
   async ({ save_to_desktop, output_path, all_monitors, delay_ms }) =>
     toMcpContent(
-      captureScreenLocal({
+      await captureScreenLocal({
         saveToDesktop: save_to_desktop,
         outputPath: output_path,
         allMonitors: all_monitors,
@@ -1247,7 +1399,7 @@ server.registerTool(
       '读取当前 Windows 剪贴板：支持文本、复制的文件路径列表，以及剪贴板中的截图/图片（直接返回原生图像画面）。',
     inputSchema: {},
   },
-  async () => toMcpContent(readClipboardLocal())
+  async () => toMcpContent(await readClipboardLocal())
 );
 
 server.registerTool(
@@ -1258,7 +1410,7 @@ server.registerTool(
       text: z.string().describe('要复制到剪贴板的文本'),
     },
   },
-  async ({ text }) => toMcpContent(writeClipboardLocal(text))
+  async ({ text }) => toMcpContent(await writeClipboardLocal(text))
 );
 
 async function main() {

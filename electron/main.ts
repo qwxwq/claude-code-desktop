@@ -14,6 +14,8 @@ import {
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { marked } from 'marked';
 import type {
   AppSettings,
   AttachmentItem,
@@ -23,14 +25,16 @@ import type {
 } from '../src/types';
 import {
   abortAllRuns,
+  abortAllRunsSync,
   abortClaudeRun,
-  detectClaudeBinary,
+  detectClaudeBinaryAsync,
   startClaudeRun,
 } from './claudeBridge';
 import {
   autoPruneOldTempCaptures,
   cleanupUnusedMediaCache,
   flushPendingSessions,
+  flushPendingSessionsSync,
   getStorageStats,
   loadSessions,
   loadSettings,
@@ -40,7 +44,13 @@ import {
   saveWindowState,
   setSaveErrorHandler,
 } from './store';
-import { exportDocxFile, exportPdfFile } from './docExport';
+import {
+  exportDocxFile,
+  exportPdfFile,
+  publishAtomicBuffer,
+  resolveExportDestPath,
+  sanitizeFileName,
+} from './docExport';
 import {
   captureRegionSnip,
   destroyWarmSnipperOverlays,
@@ -58,6 +68,51 @@ let activeSessionContext: { sessionId: string; ephemeral: boolean } = {
   sessionId: '',
   ephemeral: false,
 };
+// Only retain cleanup markers for live private processes. Closing an idle session
+// will never produce a process-close callback.
+const privateRuns = new Map<string, { deleted: boolean }>();
+// The bridge only knows about spawned processes. Track requests still waiting for CLI detection too.
+const pendingLaunches = new Map<string, SendMessageParams>();
+
+function cancelPendingLaunch(sessionId: string): void {
+  const pending = pendingLaunches.get(sessionId);
+  if (!pending) return;
+  pendingLaunches.delete(sessionId);
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    const event: ClaudeStreamEvent = {
+      kind: 'exit', sessionId, messageId: pending.messageId, runId: pending.runId,
+      code: null, aborted: true, turnSucceeded: false,
+    };
+    mainWindow.webContents.send('claude:event', event);
+  }
+}
+
+function cancelAllPendingLaunches(): void {
+  for (const id of pendingLaunches.keys()) cancelPendingLaunch(id);
+}
+
+function isAllowedRendererUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  try {
+    const parsed = new URL(rawUrl);
+    if (devUrl && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
+      return parsed.origin === new URL(devUrl).origin;
+    }
+    if (parsed.protocol !== 'file:') return false;
+    const actualPath = path.normalize(fileURLToPath(parsed)).toLowerCase();
+    const expectedPath = path.normalize(path.join(__dirname, '../dist/index.html')).toLowerCase();
+    return actualPath === expectedPath;
+  } catch {
+    return false;
+  }
+}
+
+function isTrustedIpcSender(ev: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (ev.sender !== mainWindow.webContents) return false;
+  return ev.senderFrame === ev.sender.mainFrame && isAllowedRendererUrl(ev.senderFrame?.url || '');
+}
 
 function getPrivateMediaRoot(): string {
   return path.join(os.tmpdir(), 'claude-desktop-private');
@@ -76,7 +131,7 @@ function cleanupPrivateMediaPath(sessionId?: string): void {
       ? path.join(getPrivateMediaRoot(), sessionId.replace(/[^a-zA-Z0-9_-]/g, '_'))
       : getPrivateMediaRoot();
     if (fs.existsSync(target)) {
-      fs.rmSync(target, { recursive: true, force: true });
+      fs.rmSync(target, { recursive: true, force: true, maxRetries: 4, retryDelay: 80 });
     }
   } catch {
     // ignore cleanup failures
@@ -111,11 +166,13 @@ if (!isAutomatedRun) {
 
 function isPointVisibleOnAnyDisplay(x: number, y: number, width: number, height: number): boolean {
   const displays = screen.getAllDisplays();
+  const titleBarHeight = Math.min(48, height);
   return displays.some((d) => {
     const area = d.workArea;
     const overlapX = Math.min(x + width, area.x + area.width) - Math.max(x, area.x);
-    const overlapY = Math.min(y + height, area.y + area.height) - Math.max(y, area.y);
-    return overlapX >= 120 && overlapY >= 80;
+    const titleOverlapY =
+      Math.min(y + titleBarHeight, area.y + area.height) - Math.max(y, area.y);
+    return overlapX >= 120 && titleOverlapY >= 24;
   });
 }
 
@@ -161,7 +218,7 @@ function createMainWindow(): void {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       backgroundThrottling: false,
     },
   });
@@ -404,9 +461,28 @@ function createMainWindow(): void {
     });
   }
 
+  mainWindow.webContents.on('will-navigate', (ev, url) => {
+    if (!isAllowedRendererUrl(url)) {
+      ev.preventDefault();
+      try {
+        const parsed = new URL(url);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          void shell.openExternal(parsed.href);
+        }
+      } catch {
+        // ignore invalid URL
+      }
+    }
+  });
+
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith('http://') || url.startsWith('https://')) {
-      shell.openExternal(url);
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        void shell.openExternal(parsed.href);
+      }
+    } catch {
+      // ignore invalid URL
     }
     return { action: 'deny' };
   });
@@ -431,17 +507,119 @@ function updateWindowOverlayTheme(theme: 'dark' | 'light'): void {
 }
 
 function sanitizeExportName(raw: string): string {
-  const cleaned = raw
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return cleaned || `会话记录-${Date.now()}`;
+  return sanitizeFileName(raw || `会话记录-${Date.now()}`);
+}
+
+async function exportPdfWithBuiltinElectron(
+  title: string,
+  markdownContent: string
+): Promise<{ ok: boolean; path?: string; message: string }> {
+  let pdfWin: BrowserWindow | null = null;
+  let tmpHtml = '';
+  try {
+    const destPath = resolveExportDestPath(title, '.pdf');
+    const renderedHtml = await marked.parse(markdownContent, { gfm: true, breaks: false });
+    const safeTitle = title.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const fullHtml = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;" />
+<title>${safeTitle}</title>
+<style>
+  @page { size: A4; margin: 18mm 16mm; }
+  body {
+    font-family: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+    color: #26241F;
+    font-size: 13.5px;
+    line-height: 1.75;
+    margin: 0;
+  }
+  h1, h2, h3, h4 { color: #1E1C18; margin-top: 1.3em; margin-bottom: 0.5em; line-height: 1.35; }
+  h1 { font-size: 22px; border-bottom: 1.5px solid #E5E2DA; padding-bottom: 6px; margin-top: 0; }
+  h2 { font-size: 17px; }
+  h3 { font-size: 14.5px; }
+  p { margin: 0 0 10px; }
+  ul, ol { margin: 6px 0 12px 22px; }
+  li { margin-bottom: 4px; }
+  blockquote {
+    margin: 10px 0; padding: 8px 12px;
+    border-left: 3px solid #B5573A; background: #FAF9F6; color: #55514A;
+  }
+  code {
+    font-family: "Cascadia Code", Consolas, monospace;
+    background: #F3F1EC; padding: 1px 5px; border-radius: 4px; font-size: 12.5px;
+  }
+  pre {
+    background: #F5F3EE; border: 1px solid #E5E2DA; border-radius: 8px;
+    padding: 11px 13px; overflow-x: auto; white-space: pre-wrap; word-break: break-word;
+  }
+  pre code { background: none; padding: 0; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 12.5px; }
+  th, td { border: 1px solid #D9D5CC; padding: 6px 9px; text-align: left; }
+  th { background: #F1EFEA; font-weight: 600; }
+</style>
+</head>
+<body>${renderedHtml}</body>
+</html>`;
+    tmpHtml = path.join(os.tmpdir(), `claude-builtin-pdf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.html`);
+    fs.writeFileSync(tmpHtml, fullHtml, 'utf-8');
+    pdfWin = new BrowserWindow({
+      show: false,
+      width: 900,
+      height: 1200,
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        javascript: false,
+      },
+    });
+    await pdfWin.loadURL(pathToFileURL(tmpHtml).href);
+    const pdfBuf = await pdfWin.webContents.printToPDF({
+      pageSize: 'A4',
+      printBackground: true,
+      displayHeaderFooter: false,
+    });
+    const finalPath = publishAtomicBuffer(destPath, pdfBuf);
+    return { ok: true, path: finalPath, message: 'OK' };
+  } catch (err) {
+    return {
+      ok: false,
+      message: `导出 PDF 失败：${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    if (pdfWin && !pdfWin.isDestroyed()) {
+      pdfWin.destroy();
+    }
+    if (tmpHtml) {
+      try {
+        if (fs.existsSync(tmpHtml)) fs.unlinkSync(tmpHtml);
+      } catch {
+        // ignore
+      }
+    }
+  }
 }
 
 function registerIpcHandlers(): void {
-  ipcMain.handle('app:getInfo', () => {
+  const handleIpc = <TArgs extends unknown[], TResult>(
+    channel: string,
+    handler: (ev: Electron.IpcMainInvokeEvent, ...args: TArgs) => TResult | Promise<TResult>
+  ) => {
+    ipcMain.handle(channel, (ev, ...args) => {
+      if (!isTrustedIpcSender(ev)) {
+        throw new Error(`Blocked untrusted IPC invocation on ${channel}`);
+      }
+      return handler(ev, ...(args as TArgs));
+    });
+  };
+
+  handleIpc('app:getInfo', async () => {
     currentSettings = loadSettings();
-    const binary = detectClaudeBinary(currentSettings.claudePath);
+    const binary = isAutomatedRun
+      ? { found: false, path: '', version: '' }
+      : await detectClaudeBinaryAsync(currentSettings.claudePath);
     const sessions = isAutomatedRun
       ? [
           {
@@ -530,22 +708,23 @@ function registerIpcHandlers(): void {
     };
   });
 
-  ipcMain.handle('claude:detectBinary', (_ev, customPath?: string) => {
-    return detectClaudeBinary(customPath, true);
+  handleIpc('claude:detectBinary', (_ev, customPath?: string) => {
+    return detectClaudeBinaryAsync(customPath, true);
   });
 
-  ipcMain.handle('settings:save', (_ev, settings: AppSettings) => {
+  handleIpc('settings:save', (_ev, settings: AppSettings) => {
     currentSettings = saveSettings(settings);
     updateWindowOverlayTheme(currentSettings.theme);
+    syncGlobalShortcuts();
     return currentSettings;
   });
 
-  ipcMain.handle('sessions:save', (_ev, sessions: Session[]) => {
+  handleIpc('sessions:save', (_ev, sessions: Session[]) => {
     if (isAutomatedRun || quitPending || isQuitting) return;
     saveSessions(sessions);
   });
 
-  ipcMain.handle('dialog:pickFolder', async (_ev, defaultPath?: string) => {
+  handleIpc('dialog:pickFolder', async (_ev, defaultPath?: string) => {
     if (!mainWindow) return null;
     const startDir =
       defaultPath && fs.existsSync(defaultPath) ? defaultPath : os.homedir();
@@ -558,7 +737,7 @@ function registerIpcHandlers(): void {
     return res.filePaths[0];
   });
 
-  ipcMain.handle('dialog:pickFiles', async () => {
+  handleIpc('dialog:pickFiles', async () => {
     if (!mainWindow) return [];
     const res = await dialog.showOpenDialog(mainWindow, {
       title: '选择文件或图片',
@@ -568,13 +747,22 @@ function registerIpcHandlers(): void {
     return res.filePaths;
   });
 
-  ipcMain.handle('attachments:inspectPaths', (_ev, filePaths: string[]) => {
+  const isUncOrAdsPath = (p: string): boolean => {
+    const trimmed = (p || '').trim();
+    if (!trimmed) return false;
+    if (/^[\\/]{2}/.test(trimmed)) return true;
+    const norm = path.win32.normalize(trimmed);
+    if (/^[\\/]{2}/.test(norm)) return true;
+    return norm.replace(/^[A-Za-z]:/, '').includes(':');
+  };
+
+  handleIpc('attachments:inspectPaths', (_ev, filePaths: string[]) => {
     const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.ico']);
     const results: AttachmentItem[] = [];
 
     for (const rawPath of filePaths || []) {
       const target = (rawPath || '').trim();
-      if (!target || !fs.existsSync(target)) continue;
+      if (!target || isUncOrAdsPath(target) || !fs.existsSync(target)) continue;
       try {
         const stat = fs.statSync(target);
         const name = path.basename(target) || target;
@@ -627,7 +815,8 @@ function registerIpcHandlers(): void {
 
   ipcMain.on(
     'session:setActiveContext',
-    (_ev, ctx: { sessionId?: string; ephemeral?: boolean }) => {
+    (ev, ctx: { sessionId?: string; ephemeral?: boolean }) => {
+      if (!isTrustedIpcSender(ev)) return;
       activeSessionContext = {
         sessionId: typeof ctx?.sessionId === 'string' ? ctx.sessionId : '',
         ephemeral: Boolean(ctx?.ephemeral),
@@ -635,7 +824,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleIpc(
     'attachments:savePastedImage',
     (
       _ev,
@@ -690,7 +879,7 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleIpc(
     'attachments:captureScreen',
     async (_ev, _hideWindow?: boolean, ephemeralSessionId?: string) => {
       // Write private screenshots directly into isolated temp dir (never touch pasted-images/)
@@ -701,14 +890,20 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('attachments:cleanupPrivateMedia', (_ev, sessionId?: string) => {
+  handleIpc('attachments:cleanupPrivateMedia', (_ev, sessionId?: string) => {
+    if (sessionId) {
+      cancelPendingLaunch(sessionId);
+      const active = privateRuns.get(sessionId);
+      if (active) active.deleted = true;
+      abortClaudeRun(sessionId);
+    }
     cleanupPrivateMediaPath(sessionId);
   });
 
-  ipcMain.handle('attachments:readImageDataUrl', (_ev, imagePath: string) => {
+  handleIpc('attachments:readImageDataUrl', (_ev, imagePath: string) => {
     try {
       const target = (imagePath || '').trim();
-      if (!target || !fs.existsSync(target) || !fs.statSync(target).isFile()) return null;
+      if (!target || isUncOrAdsPath(target) || !fs.existsSync(target) || !fs.statSync(target).isFile()) return null;
       const ext = path.extname(target).toLowerCase();
       const mimeMap: Record<string, string> = {
         '.png': 'image/png',
@@ -735,17 +930,42 @@ function registerIpcHandlers(): void {
   });
 
   const DANGEROUS_OPEN_EXTS = new Set([
-    '.exe', '.msi', '.bat', '.cmd', '.ps1', '.psm1', '.vbs', '.vbe',
-    '.js', '.jse', '.wsf', '.wsh', '.scr', '.com', '.pif', '.hta',
-    '.lnk', '.url', '.reg', '.cpl', '.msc', '.jar',
+    '.exe', '.msi', '.msp', '.msix', '.appx', '.bat', '.cmd', '.ps1', '.psm1', '.ps2',
+    '.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh', '.msh', '.scr', '.com', '.pif',
+    '.hta', '.chm', '.lnk', '.url', '.reg', '.cpl', '.msc', '.jar', '.py', '.pyw',
+    '.inf', '.scf', '.appref-ms', '.application', '.settingcontent-ms', '.library-ms',
+    '.searchconnector-ms',
   ]);
-  const isUncPath = (p: string) => /^(\\\\|\/\/)/.test(p.trim());
 
-  ipcMain.handle('shell:resolveRealPaths', (_ev, paths: string[]) => {
+  const resolveSafeLocalPath = (rawTarget: string, baseCwd?: string): string | null => {
+    const raw = (rawTarget || '').trim();
+    if (!raw || isUncOrAdsPath(raw)) return null;
+    let candidate = raw;
+    if (!path.isAbsolute(raw)) {
+      if (!baseCwd || !path.isAbsolute(baseCwd.trim()) || isUncOrAdsPath(baseCwd)) return null;
+      candidate = path.join(baseCwd.trim(), raw);
+    }
+    if (isUncOrAdsPath(candidate)) return null;
+    return path.normalize(candidate);
+  };
+
+  const hasDangerousTargetExt = (normalizedPath: string): boolean => {
+    const ext = path.extname(normalizedPath).toLowerCase();
+    if (DANGEROUS_OPEN_EXTS.has(ext)) return true;
+    try {
+      const real = fs.realpathSync.native(normalizedPath);
+      if (isUncOrAdsPath(real)) return true;
+      return DANGEROUS_OPEN_EXTS.has(path.extname(real).toLowerCase());
+    } catch {
+      return false;
+    }
+  };
+
+  handleIpc('shell:resolveRealPaths', (_ev, paths: string[]) => {
     const out: Record<string, string> = {};
     for (const raw of paths || []) {
       const trimmed = (raw || '').trim();
-      if (!trimmed || isUncPath(trimmed)) continue;
+      if (!trimmed || isUncOrAdsPath(trimmed)) continue;
       try {
         out[trimmed] = fs.realpathSync.native(trimmed);
       } catch {
@@ -755,61 +975,70 @@ function registerIpcHandlers(): void {
     return out;
   });
 
-  ipcMain.handle('shell:openPath', async (_ev, targetPath: string) => {
-    const raw = (targetPath || '').trim();
-    if (!raw || isUncPath(raw)) return;
-    const normalized = path.normalize(raw);
-    if (!fs.existsSync(normalized)) return;
-    const ext = path.extname(normalized).toLowerCase();
-    // Never execute scripts, shortcuts, or binaries from chat clicks — reveal in Explorer instead
-    if (DANGEROUS_OPEN_EXTS.has(ext)) {
+  handleIpc('shell:openPath', async (_ev, targetPath: string, baseCwd?: string) => {
+    const normalized = resolveSafeLocalPath(targetPath, baseCwd);
+    if (!normalized || !fs.existsSync(normalized)) return;
+    // Never execute scripts, shortcuts, symlinks to scripts, or binaries from chat clicks — reveal in Explorer instead
+    if (hasDangerousTargetExt(normalized)) {
       shell.showItemInFolder(normalized);
       return;
     }
     await shell.openPath(normalized);
   });
 
-  ipcMain.handle('shell:showItemInFolder', (_ev, targetPath: string) => {
-    const raw = (targetPath || '').trim();
-    if (!raw || isUncPath(raw)) return;
-    const normalized = path.normalize(raw);
+  handleIpc('shell:showItemInFolder', (_ev, targetPath: string, baseCwd?: string) => {
+    const normalized = resolveSafeLocalPath(targetPath, baseCwd);
+    if (!normalized) return;
     if (fs.existsSync(normalized)) {
       shell.showItemInFolder(normalized);
     } else {
       const parent = path.dirname(normalized);
-      if (fs.existsSync(parent)) {
+      if (!isUncOrAdsPath(parent) && fs.existsSync(parent) && fs.statSync(parent).isDirectory()) {
         void shell.openPath(parent);
       }
     }
   });
 
-  ipcMain.handle('shell:openFolder', async (_ev, folderPath: string) => {
-    if (folderPath && fs.existsSync(folderPath)) {
-      await shell.openPath(path.normalize(folderPath));
+  handleIpc('shell:openFolder', async (_ev, folderPath: string) => {
+    const raw = (folderPath || '').trim();
+    if (!raw || isUncOrAdsPath(raw)) return;
+    const normalized = path.normalize(raw);
+    try {
+      if (fs.existsSync(normalized) && fs.statSync(normalized).isDirectory()) {
+        await shell.openPath(normalized);
+      }
+    } catch {
+      // ignore unreadable path
     }
   });
 
-  ipcMain.handle('shell:openExternal', async (_ev, url: string) => {
-    if (url.startsWith('http://') || url.startsWith('https://')) {
-      await shell.openExternal(url);
+  handleIpc('shell:openExternal', async (_ev, url: string) => {
+    if (typeof url !== 'string' || !url.trim()) return;
+    try {
+      const parsed = new URL(url.trim());
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        await shell.openExternal(parsed.href);
+      }
+    } catch {
+      // ignore malformed URL
     }
   });
 
-  ipcMain.handle('window:getAlwaysOnTop', () => {
+  handleIpc('window:getAlwaysOnTop', () => {
     return Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isAlwaysOnTop());
   });
 
-  ipcMain.handle('window:toggleAlwaysOnTop', () => {
+  handleIpc('window:toggleAlwaysOnTop', () => {
     if (!mainWindow || mainWindow.isDestroyed()) return false;
     const next = !mainWindow.isAlwaysOnTop();
     mainWindow.setAlwaysOnTop(next, 'floating');
     return next;
   });
 
-  ipcMain.handle(
+  handleIpc(
     'session:exportMarkdown',
     async (_ev, payload: { title: string; markdown: string }) => {
-      if (!mainWindow) return { ok: false };
+      if (!mainWindow) return { ok: false, error: '主窗口未就绪' };
       const desktop = path.join(os.homedir(), 'Desktop');
       const defaultDir = fs.existsSync(desktop) ? desktop : os.homedir();
       const defaultFile = path.join(defaultDir, `${sanitizeExportName(payload.title)}.md`);
@@ -824,12 +1053,19 @@ function registerIpcHandlers(): void {
         return { ok: false };
       }
 
-      fs.writeFileSync(res.filePath, payload.markdown, 'utf-8');
-      return { ok: true, path: res.filePath };
+      try {
+        fs.writeFileSync(res.filePath, payload.markdown, 'utf-8');
+        return { ok: true, path: res.filePath };
+      } catch (err) {
+        return {
+          ok: false,
+          error: `保存 Markdown 文件失败：${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
     }
   );
 
-  ipcMain.handle(
+  handleIpc(
     'reply:exportDocx',
     async (_ev, payload: { title: string; markdown: string }) => {
       const res = await exportDocxFile(payload.title || 'AI 回复导出', payload.markdown);
@@ -840,10 +1076,14 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle(
+  handleIpc(
     'reply:exportPdf',
     async (_ev, payload: { title: string; markdown: string }) => {
-      const res = await exportPdfFile(payload.title || 'AI 回复导出', payload.markdown);
+      const docTitle = payload.title || 'AI 回复导出';
+      let res = await exportPdfFile(docTitle, payload.markdown);
+      if (!res.ok && /未在本机找到 Microsoft Edge 或 Chrome/.test(res.message)) {
+        res = await exportPdfWithBuiltinElectron(docTitle, payload.markdown);
+      }
       if (res.ok && res.path) {
         shell.showItemInFolder(res.path);
       }
@@ -851,17 +1091,33 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('storage:getStats', () => {
+  handleIpc('storage:getStats', () => {
     return getStorageStats();
   });
 
-  ipcMain.handle('storage:cleanupCache', (_ev, extraReferencedPaths?: string[]) => {
+  handleIpc('storage:cleanupCache', (_ev, extraReferencedPaths?: string[]) => {
     return cleanupUnusedMediaCache(undefined, extraReferencedPaths);
   });
 
-  ipcMain.handle('claude:sendMessage', (_ev, params: SendMessageParams) => {
+  handleIpc('claude:sendMessage', async (_ev, params: SendMessageParams) => {
     if (quitPending || isQuitting) return { ok: false, error: '正在保存并退出，未启动任务。' };
-    const binary = detectClaudeBinary(currentSettings.claudePath);
+    const { sessionId } = params;
+    if (pendingLaunches.has(sessionId)) return { ok: false, error: '本会话已有任务正在启动。' };
+    pendingLaunches.set(sessionId, params);
+    let binary;
+    try {
+      binary = await detectClaudeBinaryAsync(currentSettings.claudePath);
+    } catch (err) {
+      if (pendingLaunches.get(sessionId) !== params) return { ok: true };
+      pendingLaunches.delete(sessionId);
+      throw err;
+    }
+    // A cancelled request already received a tagged exit. Never disturb a newer request.
+    if (pendingLaunches.get(sessionId) !== params) return { ok: true };
+    pendingLaunches.delete(sessionId);
+    if (quitPending || isQuitting || !isTrustedIpcSender(_ev)) {
+      return { ok: false, error: '窗口正在退出或已切换，未启动任务。' };
+    }
     if (!binary.found) {
       return {
         ok: false,
@@ -891,55 +1147,72 @@ function registerIpcHandlers(): void {
     };
 
     let latestResultText = '';
-    return startClaudeRun(mergedParams, binary.path, (event: ClaudeStreamEvent) => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('claude:event', event);
-      }
-
-      if (event.kind === 'result' && event.resultText) {
-        latestResultText = event.resultText;
-      }
-
-      // Send background completion notification ONLY on final 'exit' so late abnormal exit never contradicts a toast
-      if (
-        event.kind === 'exit' &&
-        !event.aborted &&
-        !isAutomatedRun &&
-        currentSettings.notifyOnComplete !== false &&
-        Date.now() - startedAt >= 8000 &&
-        mainWindow &&
-        !mainWindow.isDestroyed() &&
-        (!mainWindow.isFocused() || mainWindow.isMinimized())
-      ) {
-        try {
-          if (Notification.isSupported()) {
-            const ok = event.turnSucceeded === true;
-            const notif = new Notification({
-              title: ok ? 'Claude Code 任务已完成' : 'Claude Code 执行遇到错误',
-              body: params.ephemeral
-                ? ok
-                  ? '私密临时会话任务已完成，点击返回窗口查看'
-                  : '私密临时会话执行遇到错误，点击查看'
-                : (latestResultText || event.failureReason || '点击返回窗口查看完整执行结果').slice(0, 110),
-              icon: getAppIconPath(),
-            });
-            notif.on('click', () => {
-              if (mainWindow && !mainWindow.isDestroyed()) {
-                if (mainWindow.isMinimized()) mainWindow.restore();
-                mainWindow.show();
-                mainWindow.focus();
-              }
-            });
-            notif.show();
-          }
-        } catch {
-          // ignore notification failures
+    const privateRun = params.ephemeral ? { deleted: false } : undefined;
+    const started = startClaudeRun(
+      mergedParams,
+      binary.path,
+      (event: ClaudeStreamEvent) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('claude:event', event);
         }
+
+        if (event.kind === 'result' && event.resultText) {
+          latestResultText = event.resultText;
+        }
+
+        // Send background completion notification ONLY on final 'exit' so late abnormal exit never contradicts a toast
+        if (
+          event.kind === 'exit' &&
+          !event.aborted &&
+          !isAutomatedRun &&
+          currentSettings.notifyOnComplete !== false &&
+          Date.now() - startedAt >= 8000 &&
+          mainWindow &&
+          !mainWindow.isDestroyed() &&
+          (!mainWindow.isFocused() || mainWindow.isMinimized())
+        ) {
+          try {
+            if (Notification.isSupported()) {
+              const ok = event.turnSucceeded === true;
+              const notif = new Notification({
+                title: ok ? 'Claude Code 任务已完成' : 'Claude Code 执行遇到错误',
+                body: params.ephemeral
+                  ? ok
+                    ? '私密临时会话任务已完成，点击返回窗口查看'
+                    : '私密临时会话执行遇到错误，点击查看'
+                  : (
+                      latestResultText ||
+                      event.failureReason ||
+                      '点击返回窗口查看完整执行结果'
+                    ).slice(0, 110),
+                icon: getAppIconPath(),
+              });
+              notif.on('click', () => {
+                if (mainWindow && !mainWindow.isDestroyed()) {
+                  if (mainWindow.isMinimized()) mainWindow.restore();
+                  mainWindow.show();
+                  mainWindow.focus();
+                }
+              });
+              notif.show();
+            }
+          } catch {
+            // ignore notification failures
+          }
+        }
+      },
+      () => {
+        if (!privateRun) return;
+        if (privateRuns.get(sessionId) === privateRun) privateRuns.delete(sessionId);
+        if (privateRun.deleted) cleanupPrivateMediaPath(sessionId);
       }
-    });
+    );
+    if (started.ok && privateRun) privateRuns.set(sessionId, privateRun);
+    return started;
   });
 
-  ipcMain.handle('claude:abort', (_ev, sessionId: string) => {
+  handleIpc('claude:abort', (_ev, sessionId: string) => {
+    cancelPendingLaunch(sessionId);
     abortClaudeRun(sessionId);
   });
 }
@@ -978,6 +1251,47 @@ async function triggerGlobalRegionSnip(): Promise<void> {
   }
 }
 
+function syncGlobalShortcuts(): void {
+  if (isAutomatedRun) return;
+  try {
+    globalShortcut.unregisterAll();
+  } catch {
+    // ignore
+  }
+  if (currentSettings?.enableGlobalShortcuts === false) {
+    return;
+  }
+  try {
+    globalShortcut.register('CommandOrControl+Shift+Space', () => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        createMainWindow();
+        return;
+      }
+      if (mainWindow.isMinimized() || !mainWindow.isVisible()) {
+        showAndFocusMainWindow();
+      } else if (mainWindow.isFocused()) {
+        if (currentSettings.minimizeToTray !== false) {
+          mainWindow.hide();
+        } else {
+          mainWindow.minimize();
+        }
+      } else {
+        showAndFocusMainWindow();
+      }
+    });
+  } catch {
+    // ignore shortcut conflict
+  }
+
+  try {
+    globalShortcut.register('CommandOrControl+Shift+A', () => {
+      void triggerGlobalRegionSnip();
+    });
+  } catch {
+    // ignore shortcut conflict
+  }
+}
+
 function createSystemTray(): void {
   if (isAutomatedRun || tray) return;
   try {
@@ -1009,6 +1323,7 @@ function createSystemTray(): void {
           if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('app:mainAction', { kind: 'emergency_stop_all' });
           }
+          cancelAllPendingLaunches();
           abortAllRuns();
         },
       },
@@ -1044,38 +1359,7 @@ app.whenReady().then(() => {
   registerIpcHandlers();
   createMainWindow();
   createSystemTray();
-
-  if (!isAutomatedRun) {
-    try {
-      globalShortcut.register('CommandOrControl+Shift+Space', () => {
-        if (!mainWindow || mainWindow.isDestroyed()) {
-          createMainWindow();
-          return;
-        }
-        if (mainWindow.isMinimized() || !mainWindow.isVisible()) {
-          showAndFocusMainWindow();
-        } else if (mainWindow.isFocused()) {
-          if (currentSettings.minimizeToTray !== false) {
-            mainWindow.hide();
-          } else {
-            mainWindow.minimize();
-          }
-        } else {
-          showAndFocusMainWindow();
-        }
-      });
-    } catch {
-      // ignore shortcut conflict
-    }
-
-    try {
-      globalShortcut.register('CommandOrControl+Shift+A', () => {
-        void triggerGlobalRegionSnip();
-      });
-    } catch {
-      // ignore shortcut conflict
-    }
-  }
+  syncGlobalShortcuts();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -1095,7 +1379,7 @@ function requestFinalSnapshot(win: BrowserWindow): Promise<Session[] | null> {
       ipcMain.removeListener('sessions:final', receive);
     };
     const receive = (ev: Electron.IpcMainEvent, id: number, snapshot: Session[] | null) => {
-      if (ev.sender !== sender || id !== token) return;
+      if (ev.sender !== sender || id !== token || !isTrustedIpcSender(ev)) return;
       cleanup();
       if (snapshot === null || Array.isArray(snapshot)) resolve(snapshot);
       else reject(new Error('未能读取最后的会话状态。'));
@@ -1118,20 +1402,28 @@ function requestFinalSnapshot(win: BrowserWindow): Promise<Session[] | null> {
 async function finishAndQuit(): Promise<void> {
   if (quitPending || isQuitting) return;
   quitPending = true;
+  cancelAllPendingLaunches();
   const win = mainWindow;
+  const wasVisible = Boolean(win && !win.isDestroyed() && win.isVisible());
   try {
     for (;;) {
-      let failure: string | null;
-      try {
-        if (win && !win.isDestroyed() && !win.webContents.isLoadingMainFrame()) {
+      let snapFailure: string | null = null;
+      if (win && !win.isDestroyed() && !win.webContents.isLoadingMainFrame()) {
+        try {
           win.setEnabled(false);
           const final = await requestFinalSnapshot(win);
           if (final) saveSessions(final);
+        } catch (err) {
+          snapFailure = err instanceof Error ? err.message : String(err);
         }
-        failure = await flushPendingSessions();
-      } catch (err) {
-        failure = err instanceof Error ? err.message : String(err);
       }
+      let flushFailure: string | null = null;
+      try {
+        flushFailure = await flushPendingSessions();
+      } catch (err) {
+        flushFailure = err instanceof Error ? err.message : String(err);
+      }
+      const failure = flushFailure || snapFailure;
       if (!failure) break;
       const { response } = await dialog.showMessageBox({
         type: 'error', title: '会话保存失败',
@@ -1148,8 +1440,11 @@ async function finishAndQuit(): Promise<void> {
     quitPending = false;
     if (!isQuitting && win && !win.isDestroyed()) {
       win.setEnabled(true);
-      win.show();
-      win.focus();
+      if (wasVisible) {
+        win.setOpacity(1);
+        win.show();
+        win.focus();
+      }
     }
   }
 }
@@ -1170,7 +1465,8 @@ app.on('before-quit', (ev) => {
     tray = null;
   }
   destroyWarmSnipperOverlays();
-  abortAllRuns();
+  flushPendingSessionsSync();
+  abortAllRunsSync();
   cleanupPrivateMediaPath();
 });
 

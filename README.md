@@ -55,6 +55,20 @@ npm run build
 npx electron-builder --win --dir --config.electronDist=node_modules/electron/dist --config.win.signAndEditExecutable=false
 ```
 
+## 回归测试
+
+在 Windows x64 上安装依赖后，从仓库根目录运行。测试使用合成文档和临时会话，模拟 CLI、剪贴板和截屏，不调用真实模型。已在 Node.js 24 下验证。
+
+```powershell
+# 177 项源码回归，无需打包
+npm test
+
+# 按上文完成构建和目录打包后，运行全部 180 项
+npm test -- --check-package
+```
+
+完整检查还会比对开发构建与 `release/win-unpacked` 的文件内容、启动程序内嵌的 ASAR 校验值，以及打包后 MCP 的 PDF 分页读取。修改源码后请先重新构建和打包，再运行完整检查。
+
 ## 目录结构
 
 ```text
@@ -66,6 +80,7 @@ npx electron-builder --win --dir --config.electronDist=node_modules/electron/dis
 │   ├── docExport.ts        # Word / Excel / PPT / PDF 本地导出引擎
 │   ├── store.ts            # 会话原子持久化、删除墓碑与缓存清理
 │   └── snipper.ts          # 预热透明框选截屏实现
+├── tests/                  # 桌面端回归脚本与模拟测试数据
 ├── src/                    # React + TypeScript 前端界面
 │   ├── App.tsx             # 会话、队列、工作区与主界面状态管理
 │   ├── components/         # 侧边栏、设置弹窗、Markdown/Mermaid、工具调用卡片等
@@ -75,9 +90,10 @@ npx electron-builder --win --dir --config.electronDist=node_modules/electron/dis
 
 ## 常用快捷键
 
-- `Ctrl + Shift + Space`：全局呼出 / 隐藏主窗口
-- `Ctrl + Shift + A`：全局区域框选截屏
+- `Ctrl + Shift + Space`：全局呼出 / 隐藏主窗口（可在「设置 > 常规与引擎 > 启用全局热键」中一键开关，避免与 IDE 快捷键冲突）
+- `Ctrl + Shift + A`：全局区域框选截屏（跟随全局热键开关）
 - `Ctrl + N`：新建会话
-- `Ctrl + F`：当前对话内搜索
+- `Ctrl + F`：当前对话内搜索（支持检索正文、引用、附件名、报错与工具参数/输出）
 - `Ctrl + B`：折叠 / 展开侧边栏
-- `Ctrl + ,`：打开设置弹窗
+- `Ctrl + ,`：打开设置弹窗（支持 `Esc` 快速关闭）
+- `F2`（侧边栏聚焦会话项时）：重命名会话

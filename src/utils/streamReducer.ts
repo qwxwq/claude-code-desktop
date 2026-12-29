@@ -6,10 +6,13 @@ import type {
   ToolUseBlock,
 } from '../types';
 
-function tryParseJson(raw: string): Record<string, unknown> {
-  if (!raw.trim()) return {};
+function tryParseJson(raw: string, isFinal = false): Record<string, unknown> {
+  const trimmed = raw.trim();
+  if (!trimmed || !trimmed.startsWith('{') || !trimmed.endsWith('}')) return {};
+  // Avoid O(N^2) JSON.parse thrashing on huge streaming file-write payloads until block_stop
+  if (!isFinal && trimmed.length > 16384) return {};
   try {
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(trimmed);
     return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
   } catch {
     return {};
@@ -75,7 +78,13 @@ export function applyClaudeEvent(sessions: Session[], event: ClaudeStreamEvent):
             },
           },
           sessionPatch: allowSessionId
-            ? { claudeSessionId: event.claudeSessionId, claudeSessionCwd: session.cwd }
+            ? {
+                claudeSessionId: event.claudeSessionId,
+                claudeSessionCwd: session.cwd,
+                lastCliTotalCostUsd: session.claudeSessionId === event.claudeSessionId
+                  ? session.lastCliTotalCostUsd
+                  : undefined,
+              }
             : undefined,
         };
       }
@@ -158,7 +167,7 @@ export function applyClaudeEvent(sessions: Session[], event: ClaudeStreamEvent):
           if (target.type === 'thinking') {
             blocks[idx] = { ...target, done: true };
           } else if (target.type === 'tool_use' && target.rawInputJson) {
-            const parsed = tryParseJson(target.rawInputJson);
+            const parsed = tryParseJson(target.rawInputJson, true);
             if (Object.keys(parsed).length > 0) {
               blocks[idx] = { ...target, input: parsed };
             }
@@ -179,17 +188,21 @@ export function applyClaudeEvent(sessions: Session[], event: ClaudeStreamEvent):
 
           const existingBlock = idx !== -1 ? blocks[idx] : undefined;
           if (snap.type === 'thinking') {
+            const snapThinking = snap.text || '';
+            const lastThinkingBlock = [...blocks].reverse().find((b) => b.type === 'thinking');
             if (!existingBlock) {
-              blocks.push({
-                key,
-                type: 'thinking',
-                text: snap.text || '',
-                done: true,
-              });
+              if (!lastThinkingBlock || lastThinkingBlock.text.trim() !== snapThinking.trim()) {
+                blocks.push({
+                  key,
+                  type: 'thinking',
+                  text: snapThinking,
+                  done: true,
+                });
+              }
             } else if (existingBlock.type === 'thinking') {
               blocks[idx] = {
                 ...existingBlock,
-                text: snap.text || existingBlock.text,
+                text: snapThinking || existingBlock.text,
                 done: true,
               };
             }
@@ -292,19 +305,43 @@ export function applyClaudeEvent(sessions: Session[], event: ClaudeStreamEvent):
           return b;
         });
 
-        const hasText = finalizedBlocks.some((b) => b.type === 'text' && b.text.trim().length > 0);
-        if (!hasText && event.resultText && !event.isError) {
-          finalizedBlocks.push({
-            key: `result-text`,
-            type: 'text',
-            text: event.resultText,
-          });
+        if (event.resultText && !event.isError) {
+          const tail = finalizedBlocks.at(-1);
+          if (tail?.type === 'text' && tail.text && event.resultText.startsWith(tail.text)) {
+            finalizedBlocks[finalizedBlocks.length - 1] = { ...tail, text: event.resultText };
+          } else if (!finalizedBlocks.some(b => b.type === 'text' && b.text.trim())) {
+            finalizedBlocks.push({ key: 'result-text', type: 'text', text: event.resultText });
+          }
         }
 
-        const addedCost = typeof event.costUsd === 'number' ? event.costUsd : 0;
-        const nextTotalCost = (session.totalCostUsd || 0) + addedCost;
-
         const allowSessionId = Boolean(event.claudeSessionId) && canPatchSessionIdForMsg(msg, session);
+        // Claude CLI's result.total_cost_usd is cumulative across a --resume session; compute incremental turn cost
+        let turnCostUsd = event.costUsd;
+        let nextLastCliTotalCost = session.claudeSessionId === event.claudeSessionId
+          ? session.lastCliTotalCostUsd
+          : undefined;
+        if (typeof event.costUsd === 'number' && event.costUsd >= 0) {
+          const sameCliSession =
+            Boolean(event.claudeSessionId) &&
+            Boolean(session.claudeSessionId) &&
+            event.claudeSessionId === session.claudeSessionId;
+          const prevCumulative =
+            sameCliSession && typeof session.lastCliTotalCostUsd === 'number'
+              ? session.lastCliTotalCostUsd
+              : 0;
+          turnCostUsd =
+            event.costUsd >= prevCumulative
+              ? Number((event.costUsd - prevCumulative).toFixed(6))
+              : event.costUsd;
+          if (event.claudeSessionId && allowSessionId) {
+            nextLastCliTotalCost = event.costUsd;
+          }
+        }
+        // A repeated terminal event belongs to this message, not a second billable turn.
+        const alreadyCounted = typeof meta.costUsd === 'number';
+        const addedCost = !alreadyCounted && typeof turnCostUsd === 'number' ? turnCostUsd : 0;
+        const nextTotalCost = Number(((session.totalCostUsd || 0) + addedCost).toFixed(6));
+
         return {
           msg: {
             ...msg,
@@ -314,7 +351,7 @@ export function applyClaudeEvent(sessions: Session[], event: ClaudeStreamEvent):
             resumeFailed: event.resumeFailed ?? msg.resumeFailed,
             meta: {
               ...meta,
-              costUsd: event.costUsd ?? meta.costUsd,
+              costUsd: meta.costUsd ?? turnCostUsd,
               durationMs: event.durationMs ?? meta.durationMs,
               inputTokens: event.inputTokens ?? meta.inputTokens,
               outputTokens: event.outputTokens ?? meta.outputTokens,
@@ -325,7 +362,11 @@ export function applyClaudeEvent(sessions: Session[], event: ClaudeStreamEvent):
           },
           sessionPatch: {
             ...(allowSessionId
-              ? { claudeSessionId: event.claudeSessionId, claudeSessionCwd: session.cwd }
+              ? {
+                  claudeSessionId: event.claudeSessionId,
+                  claudeSessionCwd: session.cwd,
+                  lastCliTotalCostUsd: nextLastCliTotalCost,
+                }
               : {}),
             totalCostUsd: nextTotalCost,
           },

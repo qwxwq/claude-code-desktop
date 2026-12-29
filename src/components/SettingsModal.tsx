@@ -86,11 +86,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     customSystemPrompt: settings.customSystemPrompt || '',
     notifyOnComplete: settings.notifyOnComplete !== false,
     minimizeToTray: settings.minimizeToTray !== false,
+    enableGlobalShortcuts: settings.enableGlobalShortcuts !== false,
     customSlashCommands: settings.customSlashCommands ? [...settings.customSlashCommands] : [],
   });
   const [binaryState, setBinaryState] = useState<ClaudeBinaryInfo>(binary);
   const [checking, setChecking] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState('');
 
   // Custom Slash Command form state
   const [newCmd, setNewCmd] = useState('');
@@ -102,6 +104,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [stats, setStats] = useState<StorageStats | null>(null);
   const [cleaning, setCleaning] = useState(false);
   const [cleanNotice, setCleanNotice] = useState('');
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.isComposing) {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   useEffect(() => {
     if (tab === 'storage') {
@@ -119,11 +133,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const handleAddCustomCmd = () => {
-    const rawCmd = newCmd.trim().replace(/^\/+/, '');
+  const buildMergedCommandsWithPendingForm = (
+    currentList: CustomSlashCommand[] | undefined
+  ): CustomSlashCommand[] => {
+    const rawCmd = newCmd.trim().replace(/^\/+/, '').replace(/\s+/g, '-');
     const title = newTitle.trim();
     const prompt = newPrompt.trim();
-    if (!rawCmd || !prompt) return;
+    const base = currentList || [];
+    if (!rawCmd || !prompt) return base;
     const cmdStr = `/${rawCmd}`;
     const item: CustomSlashCommand = {
       id: `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -133,10 +150,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       prompt,
       autoSend: newAutoSend,
     };
-    const nextList = [
-      ...(draft.customSlashCommands || []).filter((c) => c.cmd.toLowerCase() !== cmdStr.toLowerCase()),
-      item,
-    ];
+    return [...base.filter((c) => c.cmd.toLowerCase() !== cmdStr.toLowerCase()), item];
+  };
+
+  const handleAddCustomCmd = () => {
+    const rawCmd = newCmd.trim().replace(/^\/+/, '').replace(/\s+/g, '-');
+    const prompt = newPrompt.trim();
+    if (!rawCmd || !prompt) return;
+    const nextList = buildMergedCommandsWithPendingForm(draft.customSlashCommands);
     setDraft({ ...draft, customSlashCommands: nextList });
     setNewCmd('');
     setNewTitle('');
@@ -173,17 +194,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSaveError('');
     setSaving(true);
     try {
-      await onSave(draft);
+      const finalSettings: AppSettings =
+        newCmd.trim() && newPrompt.trim()
+          ? {
+              ...draft,
+              customSlashCommands: buildMergedCommandsWithPendingForm(draft.customSlashCommands),
+            }
+          : draft;
+      await onSave(finalSettings);
       onClose();
+    } catch (err) {
+      setSaveError(`设置未保存，请重试。${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setSaving(false);
     }
   };
 
   return (
-    <div className="modal-backdrop">
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Agent 设置">
       <div className="modal-card modal-card-wide">
         <div className="modal-header">
           <h2>Agent 设置</h2>
@@ -386,10 +417,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               <div className="shortcut-hint-bar">
                 <Keyboard size={14} />
-                <span>
+                <span style={{ flex: 1 }}>
                   <code>Ctrl+Shift+Space</code> 全局呼出 · <code>Ctrl+Shift+A</code> 全局区域截屏 ·{' '}
                   <code>Ctrl+F</code> 会话内搜索 · <code>Ctrl+N</code> 新建会话
                 </span>
+                <label className="checkbox-label" title="关闭后不再注册系统级全局热键，避免与 JetBrains / VS Code 等快捷键冲突">
+                  <input
+                    type="checkbox"
+                    checked={draft.enableGlobalShortcuts !== false}
+                    onChange={(e) =>
+                      setDraft({ ...draft, enableGlobalShortcuts: e.target.checked })
+                    }
+                  />
+                  <span>启用全局热键</span>
+                </label>
               </div>
             </>
           )}
@@ -530,6 +571,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           )}
 
           <div className="modal-footer">
+            {saveError && <span className="storage-clean-notice" role="alert">{saveError}</span>}
             <button type="button" className="btn-secondary" onClick={onClose}>
               取消
             </button>

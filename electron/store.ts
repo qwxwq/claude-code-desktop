@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,6 +15,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   customSystemPrompt: '',
   notifyOnComplete: true,
   minimizeToTray: true,
+  enableGlobalShortcuts: true,
   recentWorkspaces: [],
   favoriteWorkspaces: [],
   trustedWorkspaces: [],
@@ -96,12 +98,11 @@ function writeTombstonesSync(ids: Iterable<string>, tag: string): void {
       // fallback: write empty list if unlink blocked
       try {
         const tmpP = `${p}.sync-${tag}`;
-        fs.writeFileSync(
-          tmpP,
+        writeJsonFileAtomicSync(
+          p,
           JSON.stringify({ version: 1, updatedAt: nextMetaRev(), deletedIds: [] }),
-          'utf-8'
+          tmpP
         );
-        fs.renameSync(tmpP, p);
       } catch {
         // ignore
       }
@@ -109,12 +110,11 @@ function writeTombstonesSync(ids: Iterable<string>, tag: string): void {
     return;
   }
   const tmpP = `${p}.sync-${tag}`;
-  fs.writeFileSync(
-    tmpP,
+  writeJsonFileAtomicSync(
+    p,
     JSON.stringify({ version: 1, updatedAt: nextMetaRev(), deletedIds: arr }),
-    'utf-8'
+    tmpP
   );
-  fs.renameSync(tmpP, p);
 }
 
 async function writeTombstonesAsync(ids: Iterable<string>, tag: string): Promise<void> {
@@ -127,12 +127,11 @@ async function writeTombstonesAsync(ids: Iterable<string>, tag: string): Promise
       if (!isNotFoundErr(err)) {
         try {
           const tmpP = `${p}.tmp-${tag}`;
-          await fsp.writeFile(
-            tmpP,
+          await writeJsonFileAtomic(
+            p,
             JSON.stringify({ version: 1, updatedAt: nextMetaRev(), deletedIds: [] }),
-            'utf-8'
+            tmpP
           );
-          await fsp.rename(tmpP, p);
         } catch {
           // ignore
         }
@@ -141,12 +140,11 @@ async function writeTombstonesAsync(ids: Iterable<string>, tag: string): Promise
     return;
   }
   const tmpP = `${p}.tmp-${tag}`;
-  await fsp.writeFile(
-    tmpP,
+  await writeJsonFileAtomic(
+    p,
     JSON.stringify({ version: 1, updatedAt: nextMetaRev(), deletedIds: arr }),
-    'utf-8'
+    tmpP
   );
-  await fsp.rename(tmpP, p);
 }
 
 function getPastedImagesDir(): string {
@@ -212,10 +210,47 @@ function compactSessionForDisk(session: Session): Session {
   };
 }
 
-function sessionFingerprint(session: Session): string {
-  // The open turn can change without a new timestamp or a change in character count.
-  const { messages, ...metadata } = session;
-  return JSON.stringify([metadata, messages.length, messages.at(-1)]);
+function writeJsonFileAtomicSync(
+  targetPath: string,
+  json: string,
+  tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+): void {
+  try {
+    fs.writeFileSync(tmpPath, json, 'utf-8');
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Preserve the original write error.
+    }
+    // Never truncate the previous settings or session after a failed replacement.
+    throw err;
+  }
+}
+
+async function writeJsonFileAtomic(
+  targetPath: string,
+  json: string,
+  tmpPath: string,
+  superseded?: () => boolean
+): Promise<boolean> {
+  let committed = false;
+  try {
+    await fsp.writeFile(tmpPath, json, 'utf-8');
+    if (superseded?.()) return false;
+    await fsp.rename(tmpPath, targetPath);
+    committed = true;
+    return true;
+  } finally {
+    if (!committed) await fsp.unlink(tmpPath).catch(() => {});
+  }
+}
+
+// Time, message lengths and attachment counts do not establish snapshot equality.
+// Digest the exact payload once and keep only its fixed-size fingerprint in memory.
+function sessionFingerprint(payload: string): string {
+  return createHash('sha256').update(payload).digest('hex');
 }
 
 export interface WindowState {
@@ -248,7 +283,7 @@ export function loadWindowState(): WindowState {
 
 export function saveWindowState(state: WindowState): void {
   try {
-    fs.writeFileSync(getWindowStatePath(), JSON.stringify(state, null, 2), 'utf-8');
+    writeJsonFileAtomicSync(getWindowStatePath(), JSON.stringify(state, null, 2));
   } catch {
     // ignore non-critical window state write errors
   }
@@ -290,7 +325,7 @@ export function saveSettings(settings: AppSettings): AppSettings {
       ? settings.customSlashCommands
       : [],
   };
-  fs.writeFileSync(getSettingsPath(), JSON.stringify(merged, null, 2), 'utf-8');
+  writeJsonFileAtomicSync(getSettingsPath(), JSON.stringify(merged, null, 2));
   return merged;
 }
 
@@ -329,23 +364,44 @@ function migrateLegacySessionsIfNeeded(): Session[] | null {
   if (fs.existsSync(indexPath) || !fs.existsSync(legacyPath)) {
     return null;
   }
+  let cleaned: Session[] | null = null;
   try {
+    if (fs.existsSync(getSessionsTombstonesPath())) return null;
+    const sessionsDir = getSessionsDir();
+    const marker = `${legacyPath}.migrating`;
+    const hasSplitFiles = fs.readdirSync(sessionsDir).some(name => name.endsWith('.json'));
+    // A leftover monolith is not authoritative. Only resume an interrupted migration
+    // if its source still matches and none of the existing records have changed.
+    if (hasSplitFiles && !fs.existsSync(marker)) return null;
     const raw = fs.readFileSync(legacyPath, 'utf-8');
+    const sourceFingerprint = sessionFingerprint(raw);
+    if (hasSplitFiles && fs.readFileSync(marker, 'utf-8') !== sourceFingerprint) return null;
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return null;
-    const cleaned = parsed.map((s: Session) => sanitizeLoadedSession(s));
-    const sessionsDir = getSessionsDir();
-    const ids: string[] = [];
-    for (const s of cleaned) {
-      const compact = compactSessionForDisk(s);
-      const filePath = path.join(sessionsDir, safeSessionFileName(s.id));
-      fs.writeFileSync(filePath, JSON.stringify(compact), 'utf-8');
-      persistedFingerprints.set(s.id, sessionFingerprint(compact));
-      ids.push(s.id);
+    const records = parsed.map((s: Session) => sanitizeLoadedSession(s));
+    const byName = new Map(records.map(s => [safeSessionFileName(s.id), s]));
+    if (hasSplitFiles) {
+      for (const file of fs.readdirSync(sessionsDir)) {
+        if (!file.endsWith('.json')) continue;
+        const record = byName.get(file);
+        if (!record || fs.readFileSync(path.join(sessionsDir, file), 'utf-8') !==
+            JSON.stringify(compactSessionForDisk(record))) return null;
+      }
     }
+    cleaned = records;
+    if (!hasSplitFiles) writeJsonFileAtomicSync(marker, sourceFingerprint);
+    for (const [file, s] of byName) {
+      const filePath = path.join(sessionsDir, file);
+      if (fs.existsSync(filePath)) continue;
+      const payload = JSON.stringify(compactSessionForDisk(s));
+      writeJsonFileAtomicSync(filePath, payload);
+      persistedFingerprints.set(s.id, sessionFingerprint(payload));
+    }
+    const ids = records.map(s => s.id);
     const indexPayload = JSON.stringify({ version: 2, ids });
-    fs.writeFileSync(indexPath, indexPayload, 'utf-8');
-    lastKnownIndexOrder = ids.join(',');
+    writeJsonFileAtomicSync(indexPath, indexPayload);
+    lastKnownIndexOrder = makeIndexOrderKey(ids, []);
+    try { fs.unlinkSync(marker); } catch { /* An intact index already marks completion. */ }
 
     // Rename legacy monolithic file to backup so it doesn't duplicate space on disk forever
     const bakPath = `${legacyPath}.migrated.bak`;
@@ -355,10 +411,10 @@ function migrateLegacySessionsIfNeeded(): Session[] | null {
     } catch {
       // keep legacy file if locked
     }
-    return cleaned;
   } catch {
-    return null;
+    // Keep the complete legacy snapshot available on write failure. A later save can retry.
   }
+  return cleaned;
 }
 
 function rebuildSessionsFromDir(sessionsDir: string, indexPath: string): Session[] {
@@ -395,7 +451,7 @@ function rebuildSessionsFromDir(sessionsDir: string, indexPath: string): Session
         }
         const clean = sanitizeLoadedSession(parsed);
         recovered.push(clean);
-        persistedFingerprints.set(clean.id, sessionFingerprint(clean));
+        persistedFingerprints.set(clean.id, sessionFingerprint(JSON.stringify(clean)));
       }
     } catch {
       // skip corrupted individual file
@@ -411,8 +467,7 @@ function rebuildSessionsFromDir(sessionsDir: string, indexPath: string): Session
   try {
     const tag = `${process.pid}-${Date.now()}`;
     const tmpIndex = `${indexPath}.tmp-${tag}`;
-    fs.writeFileSync(tmpIndex, buildIndexJson(ids, pendingDeletedIds), 'utf-8');
-    fs.renameSync(tmpIndex, indexPath);
+    writeJsonFileAtomicSync(indexPath, buildIndexJson(ids, pendingDeletedIds), tmpIndex);
     writeTombstonesSync(pendingDeletedIds, tag);
     lastKnownIndexOrder = makeIndexOrderKey(ids, pendingDeletedIds);
   } catch {
@@ -467,7 +522,7 @@ export function loadSessions(): Session[] {
           const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as Session;
           const clean = sanitizeLoadedSession(parsed);
           loaded.push(clean);
-          persistedFingerprints.set(clean.id, sessionFingerprint(clean));
+          persistedFingerprints.set(clean.id, sessionFingerprint(JSON.stringify(clean)));
         } catch {
           // skip corrupted individual session without losing others
         }
@@ -509,7 +564,7 @@ export function loadSessions(): Session[] {
               const clean = sanitizeLoadedSession(parsed);
               if (!loaded.some((s) => s.id === clean.id)) {
                 loaded.push(clean);
-                persistedFingerprints.set(clean.id, sessionFingerprint(clean));
+                persistedFingerprints.set(clean.id, sessionFingerprint(JSON.stringify(clean)));
                 recoveredOrphan = true;
               }
             }
@@ -523,8 +578,7 @@ export function loadSessions(): Session[] {
         try {
           const tag = `${process.pid}-${Date.now()}`;
           const tmpIndex = `${indexPath}.tmp-${tag}`;
-          fs.writeFileSync(tmpIndex, buildIndexJson(mergedIds, pendingDeletedIds), 'utf-8');
-          fs.renameSync(tmpIndex, indexPath);
+          writeJsonFileAtomicSync(indexPath, buildIndexJson(mergedIds, pendingDeletedIds), tmpIndex);
           writeTombstonesSync(pendingDeletedIds, tag);
         } catch {
           // ignore
@@ -534,23 +588,11 @@ export function loadSessions(): Session[] {
       return loaded;
     } catch {
       // Index corrupted: self-heal by rebuilding from sessions/ directory
-      const rebuilt = rebuildSessionsFromDir(sessionsDir, indexPath);
-      if (rebuilt.length > 0) return rebuilt;
+      return rebuildSessionsFromDir(sessionsDir, indexPath);
     }
   } else {
     // Missing index: rebuild if split session files already exist on disk
-    const rebuilt = rebuildSessionsFromDir(sessionsDir, indexPath);
-    if (rebuilt.length > 0) return rebuilt;
-  }
-
-  // Fallback to legacy monolithic sessions.json if present
-  try {
-    const raw = fs.readFileSync(getLegacySessionsPath(), 'utf-8');
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.map((s: Session) => sanitizeLoadedSession(s));
-  } catch {
-    return [];
+    return rebuildSessionsFromDir(sessionsDir, indexPath);
   }
 }
 
@@ -589,14 +631,14 @@ function buildSessionsWritePlan(snapshot: Session[]): SessionsWritePlan {
     activeIds.add(session.id);
     orderedIds.push(session.id);
     pendingDeletedIds.delete(session.id);
-    const compact = compactSessionForDisk(session);
-    const fp = sessionFingerprint(compact);
+    const payload = JSON.stringify(compactSessionForDisk(session));
+    const fp = sessionFingerprint(payload);
     if (persistedFingerprints.get(session.id) !== fp) {
       dirtyFiles.push({
         id: session.id,
         fp,
         targetFile: path.join(sessionsDir, safeSessionFileName(session.id)),
-        payload: JSON.stringify(compact),
+        payload,
       });
     }
   }
@@ -621,20 +663,27 @@ async function commitSessionsAsync(
   }
   const plan = buildSessionsWritePlan(snapshot);
   const tag = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const superseded = () => writeGen < syncCommittedGen || snapshotVersion < committedVersion;
+  const repairMetadata = (): 'clobbered' => {
+    lastKnownIndexOrder = '';
+    pendingSessionsSnapshot ??= latestDesiredSnapshot || lastCommittedSnapshot;
+    return 'clobbered';
+  };
 
   // Persist independent tombstones sidecar BEFORE unlinking so even a corrupted index cannot resurrect deleted IDs
   if (pendingDeletedIds.size > 0) {
     await writeTombstonesAsync(pendingDeletedIds, tag);
+    if (superseded()) {
+      writeTombstonesSync(pendingDeletedIds, `repair-${tag}`);
+      return repairMetadata();
+    }
   }
 
   for (const item of plan.dirtyFiles) {
     const tmpFile = `${item.targetFile}.tmp-${tag}`;
-    await fsp.writeFile(tmpFile, item.payload, 'utf-8');
-    if (writeGen < syncCommittedGen || snapshotVersion < committedVersion) {
-      await fsp.unlink(tmpFile).catch(() => {});
+    if (!(await writeJsonFileAtomic(item.targetFile, item.payload, tmpFile, superseded))) {
       return 'superseded';
     }
-    await fsp.rename(tmpFile, item.targetFile);
     // If a newer snapshot was sync-flushed WHILE our rename was in flight, our rename just wrote stale/deleted data!
     if (writeGen < syncCommittedGen || snapshotVersion < committedVersion) {
       const newest = pendingSessionsSnapshot || latestDesiredSnapshot || lastCommittedSnapshot || [];
@@ -655,19 +704,10 @@ async function commitSessionsAsync(
   const preDeleteOrderKey = makeIndexOrderKey(plan.orderedIds, pendingDeletedIds);
   if (preDeleteOrderKey !== lastKnownIndexOrder || !fs.existsSync(plan.indexPath)) {
     const tmpIndex = `${plan.indexPath}.tmp-${tag}`;
-    await fsp.writeFile(tmpIndex, buildIndexJson(plan.orderedIds, pendingDeletedIds), 'utf-8');
-    if (writeGen < syncCommittedGen || snapshotVersion < committedVersion) {
-      await fsp.unlink(tmpIndex).catch(() => {});
+    if (!(await writeJsonFileAtomic(plan.indexPath, buildIndexJson(plan.orderedIds, pendingDeletedIds), tmpIndex, superseded))) {
       return 'superseded';
     }
-    await fsp.rename(tmpIndex, plan.indexPath);
-    if (writeGen < syncCommittedGen || snapshotVersion < committedVersion) {
-      lastKnownIndexOrder = '';
-      if (!pendingSessionsSnapshot) {
-        pendingSessionsSnapshot = latestDesiredSnapshot || lastCommittedSnapshot;
-      }
-      return 'clobbered';
-    }
+    if (superseded()) return repairMetadata();
     lastKnownIndexOrder = preDeleteOrderKey;
   }
 
@@ -675,32 +715,38 @@ async function commitSessionsAsync(
   const deleteErrors: string[] = [];
   let clearedAny = false;
   for (const delId of plan.deleteIds) {
+    if (superseded()) return 'superseded';
     const oldFile = path.join(plan.sessionsDir, safeSessionFileName(delId));
     try {
       await fsp.unlink(oldFile);
-      pendingDeletedIds.delete(delId);
-      persistedFingerprints.delete(delId);
-      clearedAny = true;
     } catch (err) {
-      if (isNotFoundErr(err)) {
-        pendingDeletedIds.delete(delId);
-        persistedFingerprints.delete(delId);
-        clearedAny = true;
-      } else {
+      if (!isNotFoundErr(err)) {
         deleteErrors.push(
           `删除会话 ${delId} 文件失败：${err instanceof Error ? err.message : String(err)}`
         );
+        continue;
       }
     }
+    persistedFingerprints.delete(delId);
+    // A synchronous flush may have restored this ID while the old unlink was blocked.
+    if (superseded()) return repairMetadata();
+    pendingDeletedIds.delete(delId);
+    clearedAny = true;
   }
 
   if (clearedAny && writeGen >= syncCommittedGen) {
     await writeTombstonesAsync(pendingDeletedIds, `post-${tag}`);
+    if (superseded()) {
+      writeTombstonesSync(pendingDeletedIds, `repair-post-${tag}`);
+      return repairMetadata();
+    }
     const postDeleteOrderKey = makeIndexOrderKey(plan.orderedIds, pendingDeletedIds);
     if (postDeleteOrderKey !== lastKnownIndexOrder) {
       const tmpIndex = `${plan.indexPath}.tmp-post-${tag}`;
-      await fsp.writeFile(tmpIndex, buildIndexJson(plan.orderedIds, pendingDeletedIds), 'utf-8');
-      await fsp.rename(tmpIndex, plan.indexPath);
+      if (!(await writeJsonFileAtomic(plan.indexPath, buildIndexJson(plan.orderedIds, pendingDeletedIds), tmpIndex, superseded))) {
+        return 'superseded';
+      }
+      if (superseded()) return repairMetadata();
       lastKnownIndexOrder = postDeleteOrderKey;
     }
   }
@@ -826,14 +872,12 @@ export function flushPendingSessionsSync(): string | null {
 
     for (const item of plan.dirtyFiles) {
       const tmpFile = `${item.targetFile}.sync-${tag}`;
-      fs.writeFileSync(tmpFile, item.payload, 'utf-8');
-      fs.renameSync(tmpFile, item.targetFile);
+      writeJsonFileAtomicSync(item.targetFile, item.payload, tmpFile);
       persistedFingerprints.set(item.id, item.fp);
     }
 
     const tmpIndex = `${plan.indexPath}.sync-${tag}`;
-    fs.writeFileSync(tmpIndex, buildIndexJson(plan.orderedIds, pendingDeletedIds), 'utf-8');
-    fs.renameSync(tmpIndex, plan.indexPath);
+    writeJsonFileAtomicSync(plan.indexPath, buildIndexJson(plan.orderedIds, pendingDeletedIds), tmpIndex);
     lastKnownIndexOrder = makeIndexOrderKey(plan.orderedIds, pendingDeletedIds);
 
     let clearedAny = false;
@@ -860,8 +904,7 @@ export function flushPendingSessionsSync(): string | null {
     if (clearedAny) {
       writeTombstonesSync(pendingDeletedIds, `post-${tag}`);
       const tmpPost = `${plan.indexPath}.sync-post-${tag}`;
-      fs.writeFileSync(tmpPost, buildIndexJson(plan.orderedIds, pendingDeletedIds), 'utf-8');
-      fs.renameSync(tmpPost, plan.indexPath);
+      writeJsonFileAtomicSync(plan.indexPath, buildIndexJson(plan.orderedIds, pendingDeletedIds), tmpPost);
       lastKnownIndexOrder = makeIndexOrderKey(plan.orderedIds, pendingDeletedIds);
     }
 
@@ -908,6 +951,7 @@ export function getStorageStats(liveSessions?: Session[]): StorageStats {
   const sessionsDir = getSessionsDir();
   if (fs.existsSync(sessionsDir)) {
     for (const f of fs.readdirSync(sessionsDir)) {
+      if (!f.endsWith('.json')) continue;
       try {
         const st = fs.statSync(path.join(sessionsDir, f));
         if (st.isFile()) sessionsBytes += st.size;

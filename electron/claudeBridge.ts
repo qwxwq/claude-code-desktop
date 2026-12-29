@@ -1,4 +1,10 @@
-import { spawn, execFileSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import {
+  spawn,
+  spawnSync,
+  execFile,
+  execFileSync,
+  type ChildProcessWithoutNullStreams,
+} from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,24 +17,41 @@ import type {
   SnapshotBlockInput,
 } from '../src/types';
 
+let cachedClaudeJsonMtime = -1;
+let cachedClaudeJsonExpected = '';
+let cachedClaudeJsonResult = false;
+
 function isGlobalDesktopToolkitConfigured(expectedServerPath: string): boolean {
   try {
     const claudeJsonPath = path.join(os.homedir(), '.claude.json');
     if (!fs.existsSync(claudeJsonPath)) return false;
+    const st = fs.statSync(claudeJsonPath);
+    const targetScript = path.resolve(expectedServerPath);
+    if (st.mtimeMs === cachedClaudeJsonMtime && cachedClaudeJsonExpected === targetScript) {
+      return cachedClaudeJsonResult;
+    }
     const raw = JSON.parse(fs.readFileSync(claudeJsonPath, 'utf-8')) as {
       mcpServers?: Record<string, { args?: string[] }>;
     };
     const entry = raw?.mcpServers?.['desktop-toolkit'];
-    if (!entry || !Array.isArray(entry.args) || entry.args.length === 0) return false;
-    const targetScript = path.resolve(expectedServerPath);
-    return entry.args.some((arg) => {
-      if (typeof arg !== 'string' || !arg.toLowerCase().endsWith('.cjs')) return false;
-      const configuredScript = path.resolve(arg);
-      if (process.platform === 'win32') {
-        return configuredScript.toLowerCase() === targetScript.toLowerCase() && fs.existsSync(configuredScript);
-      }
-      return configuredScript === targetScript && fs.existsSync(configuredScript);
-    });
+    let matched = false;
+    if (entry && Array.isArray(entry.args) && entry.args.length > 0) {
+      matched = entry.args.some((arg) => {
+        if (typeof arg !== 'string' || !arg.toLowerCase().endsWith('.cjs')) return false;
+        const configuredScript = path.resolve(arg);
+        if (process.platform === 'win32') {
+          return (
+            configuredScript.toLowerCase() === targetScript.toLowerCase() &&
+            fs.existsSync(configuredScript)
+          );
+        }
+        return configuredScript === targetScript && fs.existsSync(configuredScript);
+      });
+    }
+    cachedClaudeJsonMtime = st.mtimeMs;
+    cachedClaudeJsonExpected = targetScript;
+    cachedClaudeJsonResult = matched;
+    return matched;
   } catch {
     return false;
   }
@@ -49,18 +72,40 @@ function ensureBundledMcpConfigPath(): string | null {
   const cfgDir = path.join(app.getPath('userData'), 'claude-code-desktop');
   fs.mkdirSync(cfgDir, { recursive: true });
   const cfgPath = path.join(cfgDir, 'bundled-mcp.json');
-  const config = {
-    mcpServers: {
-      'desktop-toolkit': {
-        command: process.execPath,
-        args: [serverPath],
-        env: {
-          ELECTRON_RUN_AS_NODE: '1',
+  const desiredJson = JSON.stringify(
+    {
+      mcpServers: {
+        'desktop-toolkit': {
+          command: process.execPath,
+          args: [serverPath],
+          env: {
+            ELECTRON_RUN_AS_NODE: '1',
+          },
         },
       },
     },
-  };
-  fs.writeFileSync(cfgPath, JSON.stringify(config, null, 2), 'utf-8');
+    null,
+    2
+  );
+  try {
+    if (fs.existsSync(cfgPath) && fs.readFileSync(cfgPath, 'utf-8') === desiredJson) {
+      return cfgPath;
+    }
+  } catch {
+    // rewrite below
+  }
+  const tmpCfg = `${cfgPath}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    fs.writeFileSync(tmpCfg, desiredJson, 'utf-8');
+    fs.renameSync(tmpCfg, cfgPath);
+  } catch {
+    try {
+      if (fs.existsSync(tmpCfg)) fs.unlinkSync(tmpCfg);
+    } catch {
+      // ignore
+    }
+    fs.writeFileSync(cfgPath, desiredJson, 'utf-8');
+  }
   return cfgPath;
 }
 
@@ -104,8 +149,17 @@ interface ActiveRun {
 
 const activeRuns = new Map<string, ActiveRun>();
 
+function isUncOrAdsPath(raw: string): boolean {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return false;
+  if (/^[\\/]{2}/.test(trimmed)) return true;
+  const norm = path.win32.normalize(trimmed);
+  if (/^[\\/]{2}/.test(norm)) return true;
+  return norm.replace(/^[A-Za-z]:/, '').includes(':');
+}
+
 function checkExecutable(candidate: string): boolean {
-  if (!candidate) return false;
+  if (!candidate || isUncOrAdsPath(candidate)) return false;
   try {
     return fs.existsSync(candidate) && fs.statSync(candidate).isFile();
   } catch {
@@ -113,18 +167,151 @@ function checkExecutable(candidate: string): boolean {
   }
 }
 
+/**
+ * Unwrap Windows npm/pnpm/fnm/Volta .cmd wrappers directly to their underlying .exe or node+cli.js.
+ * Spawning .exe directly avoids cmd.exe's fatal newline truncation and metacharacter parsing on multiline prompts!
+ */
+function unwrapWindowsCmdShim(
+  binaryPath: string
+): { command: string; prefixArgs: string[]; extraEnv?: Record<string, string> } | null {
+  if (process.platform !== 'win32' || !/\.(cmd|bat)$/i.test(binaryPath)) return null;
+  try {
+    const dir = path.dirname(binaryPath);
+    const content = fs.readFileSync(binaryPath, 'utf-8');
+
+    // 1. Direct native binary shim: "%dp0%\node_modules\@anthropic-ai\claude-code\bin\claude.exe" %*
+    const exeMatch = content.match(/"(?:%dp0%[\\/]|%~dp0[\\/]?)([^"\r\n]+\.exe)"/i);
+    // npm often tests for a sibling node.exe before invoking it with cli.js.
+    // The interpreter alone is never the CLI.
+    if (exeMatch?.[1] && path.basename(exeMatch[1]).toLowerCase() !== 'node.exe') {
+      const candidateExe = path.resolve(dir, exeMatch[1]);
+      if (checkExecutable(candidateExe)) {
+        return { command: candidateExe, prefixArgs: [] };
+      }
+    }
+
+    // 2. Node JS script shim: "%_prog%" "%dp0%\node_modules\@anthropic-ai\claude-code\cli.js" %*
+    const jsMatch = content.match(/"(?:%dp0%[\\/]|%~dp0[\\/]?)([^"\r\n]+\.(?:m?js|cjs))"/i);
+    if (jsMatch && jsMatch[1]) {
+      const candidateJs = path.resolve(dir, jsMatch[1]);
+      if (checkExecutable(candidateJs)) {
+        const localNode = path.join(dir, 'node.exe');
+        if (checkExecutable(localNode)) {
+          return { command: localNode, prefixArgs: [candidateJs] };
+        }
+        return {
+          command: process.execPath,
+          prefixArgs: [candidateJs],
+          extraEnv: { ELECTRON_RUN_AS_NODE: '1' },
+        };
+      }
+    }
+  } catch {
+    // fall back to safe cmd invocation
+  }
+  return null;
+}
+
+function escapeCmdArgForVerbatim(arg: string): string {
+  // Collapse literal newlines (which cmd.exe always treats as hard command terminators)
+  const singleLine = arg.replace(/\r?\n+/g, ' ');
+  if (!/[ \t"&|<>^()%!]/.test(singleLine)) return singleLine;
+  // Double internal quotes and escape % outside/inside quotes safely for cmd /d /s /c
+  const quoted = `"${singleLine.replace(/"/g, '""').replace(/%/g, '%%')}"`;
+  return quoted;
+}
+
+function execFileAsync(
+  file: string,
+  args: string[],
+  timeoutMs: number,
+  extraEnv?: Record<string, string>
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      file,
+      args,
+      {
+        encoding: 'utf-8',
+        timeout: timeoutMs,
+        windowsHide: true,
+        env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
+      },
+      (err, stdout) => {
+        if (err) reject(err);
+        else resolve(stdout || '');
+      }
+    );
+  });
+}
+
 function queryVersion(binaryPath: string): string {
   try {
-    const isCmd = /\.(cmd|bat)$/i.test(binaryPath);
-    const out = execFileSync(
-      isCmd ? process.env.COMSPEC || 'cmd.exe' : binaryPath,
-      isCmd ? ['/c', binaryPath, '--version'] : ['--version'],
-      {
+    const unwrapped = unwrapWindowsCmdShim(binaryPath);
+    if (unwrapped) {
+      const out = execFileSync(unwrapped.command, [...unwrapped.prefixArgs, '--version'], {
         encoding: 'utf-8',
         timeout: 6000,
         windowsHide: true,
-      }
-    );
+        env: unwrapped.extraEnv ? { ...process.env, ...unwrapped.extraEnv } : process.env,
+      });
+      return out.trim().split(/\r?\n/)[0] || 'unknown';
+    }
+    const isCmd = /\.(cmd|bat)$/i.test(binaryPath);
+    if (isCmd) {
+      const proc = spawnSync(
+        process.env.COMSPEC || 'cmd.exe',
+        ['/d', '/s', '/c', `"${escapeCmdArgForVerbatim(binaryPath)} --version"`],
+        {
+          encoding: 'utf-8',
+          timeout: 6000,
+          windowsHide: true,
+          windowsVerbatimArguments: true,
+        }
+      );
+      return (proc.stdout || '').trim().split(/\r?\n/)[0] || 'unknown';
+    }
+    const out = execFileSync(binaryPath, ['--version'], {
+      encoding: 'utf-8',
+      timeout: 6000,
+      windowsHide: true,
+    });
+    return out.trim().split(/\r?\n/)[0] || 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+async function queryVersionAsync(binaryPath: string): Promise<string> {
+  try {
+    const unwrapped = unwrapWindowsCmdShim(binaryPath);
+    if (unwrapped) {
+      const out = await execFileAsync(
+        unwrapped.command,
+        [...unwrapped.prefixArgs, '--version'],
+        6000,
+        unwrapped.extraEnv
+      );
+      return out.trim().split(/\r?\n/)[0] || 'unknown';
+    }
+    const isCmd = /\.(cmd|bat)$/i.test(binaryPath);
+    if (isCmd) {
+      const out = await new Promise<string>((resolve, reject) => {
+        execFile(
+          process.env.COMSPEC || 'cmd.exe',
+          ['/d', '/s', '/c', `"${escapeCmdArgForVerbatim(binaryPath)} --version"`],
+          {
+            encoding: 'utf-8',
+            timeout: 6000,
+            windowsHide: true,
+            windowsVerbatimArguments: true,
+          },
+          (err, stdout) => (err ? reject(err) : resolve(stdout || ''))
+        );
+      });
+      return out.trim().split(/\r?\n/)[0] || 'unknown';
+    }
+    const out = await execFileAsync(binaryPath, ['--version'], 6000);
     return out.trim().split(/\r?\n/)[0] || 'unknown';
   } catch {
     return 'unknown';
@@ -253,6 +440,124 @@ export function detectClaudeBinary(customPath?: string, forceRefresh = false): C
   });
 }
 
+export async function detectClaudeBinaryAsync(
+  customPath?: string,
+  forceRefresh = false
+): Promise<ClaudeBinaryInfo> {
+  const trimmedCustom = (customPath || '').trim();
+  if (!forceRefresh && cachedBinaryLookup && cachedBinaryLookup.customPath === trimmedCustom) {
+    try {
+      if (cachedBinaryLookup.binaryPath && fs.existsSync(cachedBinaryLookup.binaryPath)) {
+        const st = fs.statSync(cachedBinaryLookup.binaryPath);
+        if (st.isFile() && st.mtimeMs === cachedBinaryLookup.mtimeMs) {
+          return cachedBinaryLookup.info;
+        }
+      }
+    } catch {
+      // fall through to fresh async detection
+    }
+  }
+
+  const cacheAndReturn = (info: ClaudeBinaryInfo): ClaudeBinaryInfo => {
+    if (info.found && info.path) {
+      try {
+        cachedBinaryLookup = {
+          customPath: trimmedCustom,
+          binaryPath: info.path,
+          mtimeMs: fs.statSync(info.path).mtimeMs,
+          info,
+        };
+      } catch {
+        cachedBinaryLookup = null;
+      }
+    } else {
+      cachedBinaryLookup = null;
+    }
+    return info;
+  };
+
+  if (trimmedCustom && checkExecutable(trimmedCustom)) {
+    const unwrapped = unwrapWindowsCmdShim(trimmedCustom);
+    const effectivePath =
+      unwrapped && unwrapped.prefixArgs.length === 0 ? unwrapped.command : trimmedCustom;
+    return cacheAndReturn({
+      found: true,
+      path: effectivePath,
+      version: await queryVersionAsync(effectivePath),
+      source: 'custom',
+    });
+  }
+
+  const home = os.homedir();
+  const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+  const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+
+  const candidates =
+    process.platform === 'win32'
+      ? [
+          path.join(appData, 'npm', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'),
+          path.join(home, '.local', 'bin', 'claude.exe'),
+          path.join(home, '.claude', 'local', 'claude.exe'),
+          path.join(localAppData, 'Programs', 'claude', 'claude.exe'),
+          path.join(home, '.bun', 'bin', 'claude.exe'),
+          path.join(appData, 'npm', 'claude.cmd'),
+        ]
+      : [
+          path.join(home, '.local', 'bin', 'claude'),
+          '/usr/local/bin/claude',
+          '/opt/homebrew/bin/claude',
+        ];
+
+  for (const candidate of candidates) {
+    if (checkExecutable(candidate)) {
+      const unwrapped = unwrapWindowsCmdShim(candidate);
+      const effectivePath =
+        unwrapped && unwrapped.prefixArgs.length === 0 ? unwrapped.command : candidate;
+      return cacheAndReturn({
+        found: true,
+        path: effectivePath,
+        version: await queryVersionAsync(effectivePath),
+        source: 'detected',
+      });
+    }
+  }
+
+  try {
+    const lookupCmd = process.platform === 'win32' ? 'where.exe' : 'which';
+    const rawOut = await execFileAsync(lookupCmd, ['claude'], 5000);
+    const found = rawOut
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const preferred =
+      found.find((p) => /\.exe$/i.test(p)) ||
+      found.find((p) => /\.cmd$/i.test(p)) ||
+      found[0];
+
+    if (preferred && checkExecutable(preferred)) {
+      const unwrapped = unwrapWindowsCmdShim(preferred);
+      const effectivePath =
+        unwrapped && unwrapped.prefixArgs.length === 0 ? unwrapped.command : preferred;
+      return cacheAndReturn({
+        found: true,
+        path: effectivePath,
+        version: await queryVersionAsync(effectivePath),
+        source: 'detected',
+      });
+    }
+  } catch {
+    // ignore
+  }
+
+  return cacheAndReturn({
+    found: false,
+    path: '',
+    version: '',
+    source: 'missing',
+  });
+}
+
 function isUsingDeepSeekBackend(): boolean {
   const envUrl = process.env.ANTHROPIC_BASE_URL || '';
   if (envUrl) return /deepseek/i.test(envUrl);
@@ -328,16 +633,34 @@ function extractToolResultText(content: unknown): string {
   return '';
 }
 
+function killDirectChild(child: ChildProcessWithoutNullStreams): void {
+  if (child.exitCode != null || child.signalCode != null || child.killed) return;
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    // The process may have exited between the status check and the kill request.
+  }
+}
+
 function killProcessTree(child: ChildProcessWithoutNullStreams): void {
   if (!child.pid) return;
   if (process.platform === 'win32') {
     try {
-      spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+      const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
         windowsHide: true,
         stdio: 'ignore',
+        timeout: 4000,
       });
+      let attemptedFallback = false;
+      const fallback = () => {
+        if (attemptedFallback) return;
+        attemptedFallback = true;
+        killDirectChild(child);
+      };
+      killer.once('error', fallback);
+      killer.once('close', code => { if (code !== 0) fallback(); });
     } catch {
-      child.kill();
+      killDirectChild(child);
     }
   } else {
     child.kill('SIGTERM');
@@ -359,10 +682,38 @@ export function abortAllRuns(): void {
   activeRuns.clear();
 }
 
+export function abortAllRunsSync(): void {
+  for (const [, run] of activeRuns) {
+    run.aborted = true;
+    const pid = run.child.pid;
+    if (!pid) continue;
+    if (process.platform === 'win32') {
+      try {
+        const killed = spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], {
+          windowsHide: true,
+          stdio: 'ignore',
+          timeout: 4000,
+        });
+        if (killed.error || killed.status !== 0) killDirectChild(run.child);
+      } catch {
+        killDirectChild(run.child);
+      }
+    } else {
+      try {
+        run.child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+  }
+  activeRuns.clear();
+}
+
 export function startClaudeRun(
   params: SendMessageParams,
   binaryPath: string,
-  emit: (event: ClaudeStreamEvent) => void
+  emit: (event: ClaudeStreamEvent) => void,
+  onProcessClosed?: () => void
 ): { ok: boolean; error?: string } {
   if (!binaryPath || !checkExecutable(binaryPath)) {
     return {
@@ -470,20 +821,41 @@ export function startClaudeRun(
     delete env.CLAUDE_DESKTOP_PRIVATE_DIR;
   }
 
-  const isCmd = /\.(cmd|bat)$/i.test(binaryPath);
-  const child = isCmd
-    ? spawn(process.env.COMSPEC || 'cmd.exe', ['/c', binaryPath, ...args], {
+  const unwrapped = unwrapWindowsCmdShim(binaryPath);
+  if (unwrapped?.extraEnv) {
+    Object.assign(env, unwrapped.extraEnv);
+  }
+  const isCmd = !unwrapped && /\.(cmd|bat)$/i.test(binaryPath);
+  const child = unwrapped
+    ? spawn(unwrapped.command, [...unwrapped.prefixArgs, ...args], {
         cwd,
         env,
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
       })
-    : spawn(binaryPath, args, {
-        cwd,
-        env,
-        windowsHide: true,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
+    : isCmd
+      ? spawn(
+          process.env.COMSPEC || 'cmd.exe',
+          [
+            '/d',
+            '/s',
+            '/c',
+            `"${[binaryPath, ...args].map(escapeCmdArgForVerbatim).join(' ')}"`,
+          ],
+          {
+            cwd,
+            env,
+            windowsHide: true,
+            windowsVerbatimArguments: true,
+            stdio: ['pipe', 'pipe', 'pipe'],
+          }
+        )
+      : spawn(binaryPath, args, {
+          cwd,
+          env,
+          windowsHide: true,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
 
   const runState: ActiveRun = { runId, child, aborted: false };
   activeRuns.set(params.sessionId, runState);
@@ -518,8 +890,7 @@ export function startClaudeRun(
   let stepIndex = 0;
   let currentMsgId = '';
   let snapshotSeq = 0;
-  let stepStreamedTextLen = 0;
-  let stepStreamedThinkingLen = 0;
+  let lastMsgId = '';
   let latestStepContextInput = 0;
   let latestStepOutput = 0;
   let latestStepCacheRead = 0;
@@ -530,8 +901,16 @@ export function startClaudeRun(
   let resultIsError = false;
   let resultDeferred = false;
   const usingDeepSeek = isUsingDeepSeekBackend();
-  const streamedTextByMsg = new Map<string, number>();
-  const streamedThinkingByMsg = new Map<string, number>();
+  // Snapshot coverage is per block. A streamed preamble must not suppress a later
+  // text block, and a truncated delta sequence may need its missing suffix.
+  const streamedBlocks = new Map<string, Map<number, { kind: 'text' | 'thinking'; text: string }>>();
+  const rememberDelta = (index: number, kind: 'text' | 'thinking', text: string) => {
+    let parts = streamedBlocks.get(currentMsgId);
+    if (!parts) streamedBlocks.set(currentMsgId, parts = new Map());
+    const part = parts.get(index);
+    if (part?.kind === kind) part.text += text;
+    else parts.set(index, { kind, text });
+  };
   const emittedSnapKeysByMsg = new Map<string, Set<string>>();
   const toolNameById = new Map<string, string>();
   const toolInputJsonByBlockKey = new Map<string, { toolUseId: string; rawJson: string }>();
@@ -614,6 +993,14 @@ export function startClaudeRun(
     crlfDelay: Infinity,
   });
 
+  let streamError = '';
+  const onStreamError = (name: string, err: Error) => {
+    const text = '读取 ' + name + ' 失败，无法确认任务完整性：' + err.message;
+    streamError ||= text;
+    emitTagged({ sessionId: params.sessionId, messageId: params.messageId, kind: 'stderr', text });
+  };
+  rl.on('error', err => onStreamError('stdout', err));
+
   rl.on('line', (rawLine) => {
     const line = rawLine.trim();
     if (!line) return;
@@ -625,6 +1012,7 @@ export function startClaudeRun(
       return;
     }
 
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return;
     const type = data.type as string | undefined;
 
     if (type === 'system' && data.subtype === 'init') {
@@ -645,8 +1033,6 @@ export function startClaudeRun(
 
       if (evType === 'message_start') {
         stepIndex += 1;
-        stepStreamedTextLen = 0;
-        stepStreamedThinkingLen = 0;
         const msg = ev.message as Record<string, unknown> | undefined;
         const stepIn = computeStepInputTokens(msg?.usage);
         if (stepIn > 0) {
@@ -687,7 +1073,7 @@ export function startClaudeRun(
         if (cbType === 'thinking' || cbType === 'text' || cbType === 'tool_use') {
           if (cbType === 'tool_use' && typeof cb.id === 'string' && typeof cb.name === 'string') {
             toolNameById.set(cb.id, cb.name);
-            registerExportToolCall(cb.id, cb.name);
+            registerExportToolCall(cb.id, cb.name, cb.input as Record<string, unknown> | undefined);
             toolInputJsonByBlockKey.set(`${currentMsgId}:${index}`, {
               toolUseId: cb.id,
               rawJson: '',
@@ -715,11 +1101,7 @@ export function startClaudeRun(
         const delta = (ev.delta || {}) as Record<string, unknown>;
         const deltaType = delta.type as string | undefined;
         if (deltaType === 'thinking_delta' && typeof delta.thinking === 'string') {
-          stepStreamedThinkingLen += delta.thinking.length;
-          streamedThinkingByMsg.set(
-            currentMsgId,
-            (streamedThinkingByMsg.get(currentMsgId) || 0) + delta.thinking.length
-          );
+          rememberDelta(index, 'thinking', delta.thinking);
           emitTagged({
             sessionId: params.sessionId,
             messageId: params.messageId,
@@ -729,11 +1111,7 @@ export function startClaudeRun(
             text: delta.thinking,
           });
         } else if (deltaType === 'text_delta' && typeof delta.text === 'string') {
-          stepStreamedTextLen += delta.text.length;
-          streamedTextByMsg.set(
-            currentMsgId,
-            (streamedTextByMsg.get(currentMsgId) || 0) + delta.text.length
-          );
+          rememberDelta(index, 'text', delta.text);
           emitTagged({
             sessionId: params.sessionId,
             messageId: params.messageId,
@@ -782,6 +1160,7 @@ export function startClaudeRun(
       }
 
       if (evType === 'message_stop') {
+        lastMsgId = currentMsgId;
         currentMsgId = '';
         return;
       }
@@ -799,15 +1178,31 @@ export function startClaudeRun(
         }
       }
       const content = Array.isArray(msg.content) ? msg.content : [];
-      const msgKey =
-        typeof msg.id === 'string' && msg.id
-          ? msg.id
-          : currentMsgId || `step-${stepIndex || 1}`;
-
-      const hasStreamedText =
-        (streamedTextByMsg.get(msgKey) || 0) > 0 || stepStreamedTextLen > 0;
-      const hasStreamedThinking =
-        (streamedThinkingByMsg.get(msgKey) || 0) > 0 || stepStreamedThinkingLen > 0;
+      const hasExplicitMsgId = typeof msg.id === 'string' && msg.id.length > 0;
+      const msgKey = hasExplicitMsgId
+        ? (msg.id as string)
+        : currentMsgId || lastMsgId || `step-${stepIndex || 1}`;
+      const parts = streamedBlocks.get(msgKey);
+      const reconcileStream = (index: number, kind: 'text' | 'thinking', text: string): boolean => {
+        if (!parts) return false;
+        // Single-block snapshots may be renumbered relative to their streamed blocks.
+        for (const part of parts.values()) {
+          if (part.kind === kind && part.text === text) return true;
+        }
+        const part = parts.get(index);
+        if (!part || part.kind !== kind || !part.text) return false;
+        if (part.text.startsWith(text)) return true;
+        if (!text.startsWith(part.text)) return false;
+        const suffix = text.slice(part.text.length);
+        part.text = text;
+        emitTagged({
+          sessionId: params.sessionId, messageId: params.messageId, kind: 'block_delta',
+          blockKey: msgKey + ':' + index,
+          deltaType: kind === 'text' ? 'text_delta' : 'thinking_delta',
+          text: suffix,
+        });
+        return true;
+      };
       let seenSnaps = emittedSnapKeysByMsg.get(msgKey);
       if (!seenSnaps) {
         seenSnaps = new Set<string>();
@@ -821,7 +1216,7 @@ export function startClaudeRun(
         const b = rawBlock as Record<string, unknown>;
         if (b.type === 'thinking') {
           const text = typeof b.thinking === 'string' ? b.thinking : '';
-          if (!text.trim() || hasStreamedThinking) return;
+          if (!text.trim() || reconcileStream(idx, 'thinking', text)) return;
           const dedupKey = `thinking:${text}`;
           if (seenSnaps!.has(dedupKey)) return;
           seenSnaps!.add(dedupKey);
@@ -832,7 +1227,7 @@ export function startClaudeRun(
           });
         } else if (b.type === 'text') {
           const text = typeof b.text === 'string' ? b.text : '';
-          if (!text.trim() || hasStreamedText) return;
+          if (!text.trim() || reconcileStream(idx, 'text', text)) return;
           const dedupKey = `text:${text}`;
           if (seenSnaps!.has(dedupKey)) return;
           seenSnaps!.add(dedupKey);
@@ -874,8 +1269,7 @@ export function startClaudeRun(
     }
 
     if (type === 'user' && data.message && typeof data.message === 'object') {
-      stepStreamedTextLen = 0;
-      stepStreamedThinkingLen = 0;
+      lastMsgId = '';
       const msg = data.message as Record<string, unknown>;
       const content = Array.isArray(msg.content) ? msg.content : [];
       for (const item of content) {
@@ -974,22 +1368,22 @@ export function startClaudeRun(
     }
   });
 
-  child.stderr.on('data', (chunk: Buffer) => {
-    const filtered = chunk
-      .toString('utf-8')
-      .split(/\r?\n/)
-      .filter((line) => line.trim() && !line.includes('[claude-code:unrecognized_model]'))
-      .join('\n')
-      .trim();
-    if (filtered) {
-      collectedStderr += (collectedStderr ? '\n' : '') + filtered;
-      emitTagged({
-        sessionId: params.sessionId,
-        messageId: params.messageId,
-        kind: 'stderr',
-        text: filtered,
-      });
-    }
+  const errRl = readline.createInterface({
+    input: child.stderr,
+    crlfDelay: Infinity,
+  });
+
+  errRl.on('error', err => onStreamError('stderr', err));
+  errRl.on('line', (rawErrLine) => {
+    const trimmed = rawErrLine.trim();
+    if (!trimmed || trimmed.includes('[claude-code:unrecognized_model]')) return;
+    collectedStderr += (collectedStderr ? '\n' : '') + trimmed;
+    emitTagged({
+      sessionId: params.sessionId,
+      messageId: params.messageId,
+      kind: 'stderr',
+      text: trimmed,
+    });
   });
 
   child.on('error', (err) => {
@@ -1006,11 +1400,22 @@ export function startClaudeRun(
   child.on('close', (code) => {
     if (exitEmitted) return;
     exitEmitted = true;
+    try {
+      rl.close();
+      errRl.close();
+    } catch {
+      // ignore
+    }
     // Always read runState.aborted directly (abortAllRuns clears activeRuns before close fires!)
     const current = activeRuns.get(params.sessionId);
     const aborted = runState.aborted;
     if (current === runState) {
       activeRuns.delete(params.sessionId);
+    }
+    try {
+      onProcessClosed?.();
+    } catch {
+      // ignore cleanup callback error
     }
     if (!aborted && !sawResultEvent && code !== 0 && params.claudeSessionId && isResumeErrorText(collectedStderr)) {
       sawResultEvent = true;
@@ -1024,18 +1429,25 @@ export function startClaudeRun(
         resultText: `续接历史上下文失败（本地会话记录可能已过期或工作目录变更）。\n原错误：${collectedStderr.trim()}`,
       });
     }
-    // A parallel call that was already running when a failure arrived cannot be its retry.
+    // A successful retry must target the same file and start after its failure.
     const unconfirmedExportTargets: string[] = [];
     const lastSuccessStart = new Map<string, number>();
     const lastFailure = new Map<string, number>();
     for (const rec of exportCallsById.values()) {
       if (rec.status === 'pending') unconfirmedExportTargets.push(rec.targetKey);
-      if (rec.status === 'ok') lastSuccessStart.set(rec.targetKey, rec.startedAt);
-      if (rec.failedAt) lastFailure.set(rec.targetKey, Math.max(lastFailure.get(rec.targetKey) || 0, rec.failedAt));
+      if (rec.status === 'ok') {
+        lastSuccessStart.set(
+          rec.targetKey,
+          Math.max(lastSuccessStart.get(rec.targetKey) || 0, rec.startedAt)
+        );
+      }
+      if (rec.failedAt) {
+        lastFailure.set(rec.targetKey, Math.max(lastFailure.get(rec.targetKey) || 0, rec.failedAt));
+      }
     }
     const failedExportTargets: string[] = [];
-    for (const [targetKey, failure] of lastFailure) {
-      if ((lastSuccessStart.get(targetKey) || 0) < failure) failedExportTargets.push(targetKey);
+    for (const [targetKey, failedAt] of lastFailure) {
+      if ((lastSuccessStart.get(targetKey) || 0) <= failedAt) failedExportTargets.push(targetKey);
     }
     const hasUnresolvedExportFailure = failedExportTargets.length > 0;
     const hasUnconfirmedExport = unconfirmedExportTargets.length > 0;
@@ -1043,6 +1455,7 @@ export function startClaudeRun(
     const turnSucceeded =
       !aborted &&
       !stdinErrorMsg &&
+      !streamError &&
       code === 0 &&
       sawValidResultEvent &&
       !sawIncompleteResult &&
@@ -1055,6 +1468,8 @@ export function startClaudeRun(
     if (!aborted && !turnSucceeded) {
       if (stdinErrorMsg) {
         failureReason = `向 Claude Code 输入管道写入失败: ${stdinErrorMsg}`;
+      } else if (streamError) {
+        failureReason = streamError;
       } else if (code !== 0) {
         failureReason = collectedStderr.trim() || `进程异常退出 (exit code ${code ?? 'null'})`;
       } else if (!sawResultEvent) {

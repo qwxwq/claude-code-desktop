@@ -6,7 +6,7 @@ interface ThinkingCardProps {
   block: ThinkingBlock;
 }
 
-export const ThinkingCard: React.FC<ThinkingCardProps> = ({ block }) => {
+export const ThinkingCard: React.FC<ThinkingCardProps> = React.memo(({ block }) => {
   const [expanded, setExpanded] = useState(false);
 
   if (!block.text.trim() && block.done) {
@@ -38,4 +38,6 @@ export const ThinkingCard: React.FC<ThinkingCardProps> = ({ block }) => {
       )}
     </div>
   );
-};
+});
+
+ThinkingCard.displayName = 'ThinkingCard';

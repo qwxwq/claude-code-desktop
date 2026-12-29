@@ -1,9 +1,10 @@
 import React, { useEffect, useId, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
+import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import rehypeHighlight from 'rehype-highlight';
+import type { PluggableList } from 'unified';
 import 'katex/dist/katex.min.css';
 import { Check, Code2, Copy, FileText, FolderOpen, GitGraph } from 'lucide-react';
 
@@ -13,8 +14,9 @@ interface MarkdownViewProps {
 
 const WINDOWS_PATH_RE =
   /([A-Za-z]:\\(?:[^\s"'`<>|*?()[\]{},;，。！？、：；]+(?:\\[^\s"'`<>|*?()[\]{},;，。！？、：；]+)+))/g;
+// Backticked inline code already bounds start/end, so allow internal single spaces, parentheses, and brackets
 const SINGLE_WINDOWS_PATH_RE =
-  /^[A-Za-z]:\\(?:[^\s"'`<>|*?()[\]{},;，。！？、：；]+(?:\\[^\s"'`<>|*?()[\]{},;，。！？、：；]+)+)$/;
+  /^[A-Za-z]:\\(?:[^"'`<>|*?\r\n\\]+\\)+[^"'`<>|*?\r\n\\]+$/;
 
 function cleanTrailingPunctuation(raw: string): { pathStr: string; trailing: string } {
   const m = raw.match(/^(.*?)([.,;:!?)}\]]+)$/);
@@ -27,7 +29,8 @@ function getPathBaseName(fullPath: string): string {
   return parts[parts.length - 1] || fullPath;
 }
 
-const EXECUTABLE_PATH_RE = /\.(exe|msi|bat|cmd|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|scr|com|pif|hta|lnk|url|reg|cpl|msc|jar)$/i;
+const EXECUTABLE_PATH_RE =
+  /\.(exe|msi|msp|msix|appx|bat|cmd|ps1|psm1|ps2|vbs|vbe|js|jse|wsf|wsh|msh|scr|com|pif|hta|chm|lnk|url|reg|cpl|msc|jar|py|pyw|inf|scf|appref-ms|application)$/i;
 
 function LocalPathChip({ fullPath }: { fullPath: string }) {
   const isExec = EXECUTABLE_PATH_RE.test(fullPath);
@@ -100,6 +103,31 @@ function renderTextWithLocalPaths(children: React.ReactNode): React.ReactNode {
 }
 
 let mermaidModulePromise: Promise<typeof import('mermaid')> | null = null;
+let lastInitializedMermaidTheme = '';
+const themeSubscribers = new Set<(theme: string) => void>();
+let sharedThemeObserver: MutationObserver | null = null;
+
+function subscribeDocumentTheme(cb: (theme: string) => void): () => void {
+  themeSubscribers.add(cb);
+  if (!sharedThemeObserver && typeof MutationObserver !== 'undefined') {
+    sharedThemeObserver = new MutationObserver(() => {
+      const next = document.documentElement.getAttribute('data-theme') || 'dark';
+      for (const sub of themeSubscribers) sub(next);
+    });
+    sharedThemeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    });
+  }
+  return () => {
+    themeSubscribers.delete(cb);
+    if (themeSubscribers.size === 0 && sharedThemeObserver) {
+      sharedThemeObserver.disconnect();
+      sharedThemeObserver = null;
+    }
+  };
+}
+
 function loadMermaid() {
   if (!mermaidModulePromise) {
     mermaidModulePromise = import('mermaid');
@@ -107,8 +135,17 @@ function loadMermaid() {
   return mermaidModulePromise;
 }
 
+function cleanupMermaidTempDom(uniqueId: string): void {
+  try {
+    document.getElementById(uniqueId)?.remove();
+    document.getElementById(`d${uniqueId}`)?.remove();
+  } catch {
+    // ignore DOM cleanup failure
+  }
+}
+
 function MermaidBlock({ code }: { code: string }) {
-  const reactId = useId().replace(/:/g, '');
+  const reactId = useId().replace(/[^a-zA-Z0-9]/g, '');
   const [svgHtml, setSvgHtml] = useState<string>('');
   const [showSource, setShowSource] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -116,55 +153,56 @@ function MermaidBlock({ code }: { code: string }) {
     () => document.documentElement.getAttribute('data-theme') || 'dark'
   );
 
-  useEffect(() => {
-    const obs = new MutationObserver(() => {
-      const next = document.documentElement.getAttribute('data-theme') || 'dark';
-      setThemeKey(next);
-    });
-    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
-    return () => obs.disconnect();
-  }, []);
+  useEffect(() => subscribeDocumentTheme(setThemeKey), []);
 
   useEffect(() => {
     let cancelled = false;
     const trimmed = code.trim();
-    if (!trimmed) return;
+    if (!trimmed || trimmed.length > 10000) return;
 
     const timer = window.setTimeout(async () => {
+      const uniqueId = `mmd_${reactId}_${Date.now()}`;
       try {
         const mod = await loadMermaid();
         const mermaid = mod.default;
         const isDark = themeKey !== 'light';
-        mermaid.initialize({
-          startOnLoad: false,
-          securityLevel: 'strict',
-          theme: isDark ? 'dark' : 'default',
-          themeVariables: isDark
-            ? {
-                primaryColor: '#2D2B28',
-                primaryBorderColor: '#E08A6D',
-                primaryTextColor: '#ECE9E2',
-                lineColor: '#A8A49B',
-                secondaryColor: '#23211E',
-                tertiaryColor: '#1F1E1C',
-              }
-            : {
-                primaryColor: '#FAF9F6',
-                primaryBorderColor: '#B5573A',
-                primaryTextColor: '#26241F',
-                lineColor: '#66625A',
-              },
-        });
-        const uniqueId = `mmd_${reactId}_${Date.now()}`;
-        if (trimmed.length > 10000) return;
+        const targetTheme = isDark ? 'dark' : 'light';
+        if (lastInitializedMermaidTheme !== targetTheme) {
+          mermaid.initialize({
+            startOnLoad: false,
+            securityLevel: 'strict',
+            suppressErrorRendering: true,
+            theme: isDark ? 'dark' : 'default',
+            themeVariables: isDark
+              ? {
+                  primaryColor: '#2D2B28',
+                  primaryBorderColor: '#E08A6D',
+                  primaryTextColor: '#ECE9E2',
+                  lineColor: '#A8A49B',
+                  secondaryColor: '#23211E',
+                  tertiaryColor: '#1F1E1C',
+                }
+              : {
+                  primaryColor: '#FAF9F6',
+                  primaryBorderColor: '#B5573A',
+                  primaryTextColor: '#26241F',
+                  lineColor: '#66625A',
+                },
+          });
+          lastInitializedMermaidTheme = targetTheme;
+        }
+        const valid = await mermaid.parse(trimmed, { suppressErrors: true });
+        if (!valid || cancelled) return;
         const rendered = await mermaid.render(uniqueId, trimmed);
         if (!cancelled && rendered?.svg) {
           setSvgHtml(rendered.svg);
         }
       } catch {
         // Keep previous valid SVG or fallback to source during partial streaming
+      } finally {
+        cleanupMermaidTempDom(uniqueId);
       }
-    }, 120);
+    }, 140);
 
     return () => {
       cancelled = true;
@@ -173,10 +211,13 @@ function MermaidBlock({ code }: { code: string }) {
   }, [code, reactId, themeKey]);
 
   const handleCopy = () => {
-    navigator.clipboard?.writeText(code).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    });
+    navigator.clipboard
+      ?.writeText(code)
+      .then(() => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1800);
+      })
+      .catch(() => {});
   };
 
   return (
@@ -208,6 +249,17 @@ function MermaidBlock({ code }: { code: string }) {
       {svgHtml && !showSource ? (
         <div
           className="mermaid-canvas"
+          onClick={(e) => {
+            const anchor = (e.target as Element | null)?.closest?.('a');
+            if (anchor) {
+              e.preventDefault();
+              const href =
+                anchor.getAttribute('href') || anchor.getAttribute('xlink:href') || '';
+              if (href && /^https?:\/\//i.test(href)) {
+                void window.desktopAPI?.openExternal(href);
+              }
+            }
+          }}
           dangerouslySetInnerHTML={{ __html: svgHtml }}
         />
       ) : (
@@ -245,10 +297,13 @@ function CodeBlock({
   }
 
   const handleCopy = () => {
-    navigator.clipboard?.writeText(rawText).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    });
+    navigator.clipboard
+      ?.writeText(rawText)
+      .then(() => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1800);
+      })
+      .catch(() => {});
   };
 
   return (
@@ -267,59 +322,81 @@ function CodeBlock({
   );
 }
 
+// Hoisted static plugin & component maps: avoids remounting subtrees and 190-grammar auto-detect freezes during streaming
+const REMARK_PLUGINS: PluggableList = [remarkGfm, remarkMath];
+const REHYPE_PLUGINS: PluggableList = [
+  [rehypeKatex, { strict: false, throwOnError: false }],
+  [rehypeHighlight, { detect: false, ignoreMissing: true }],
+];
+
+const MD_COMPONENTS: Components = {
+  pre({ children }) {
+    if (React.isValidElement<{ className?: string; children?: React.ReactNode }>(children)) {
+      return (
+        <CodeBlock className={children.props.className}>
+          {children.props.children}
+        </CodeBlock>
+      );
+    }
+    return <pre className="md-pre">{children}</pre>;
+  },
+  code({ className, children, ...rest }) {
+    const text = typeof children === 'string' ? children.trim() : '';
+    if (!className && text && SINGLE_WINDOWS_PATH_RE.test(text)) {
+      return <LocalPathChip fullPath={text} />;
+    }
+    return (
+      <code className={className} {...rest}>
+        {children}
+      </code>
+    );
+  },
+  p({ children }) {
+    return <p>{renderTextWithLocalPaths(children)}</p>;
+  },
+  li({ children }) {
+    return <li>{renderTextWithLocalPaths(children)}</li>;
+  },
+  td({ children }) {
+    return <td>{renderTextWithLocalPaths(children)}</td>;
+  },
+  th({ children }) {
+    return <th>{renderTextWithLocalPaths(children)}</th>;
+  },
+  blockquote({ children }) {
+    return <blockquote>{renderTextWithLocalPaths(children)}</blockquote>;
+  },
+  table({ children }) {
+    return (
+      <div className="md-table-wrap">
+        <table>{children}</table>
+      </div>
+    );
+  },
+  a({ href, children }) {
+    return (
+      <a
+        href={href}
+        onClick={(e) => {
+          e.preventDefault();
+          if (href) {
+            void window.desktopAPI?.openExternal(href);
+          }
+        }}
+      >
+        {children}
+      </a>
+    );
+  },
+};
+
 export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({ content }) => {
   return (
     <div className="md-body">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[
-          [rehypeKatex, { strict: false, throwOnError: false }],
-          [rehypeHighlight, { detect: true, ignoreMissing: true }],
-        ]}
-        components={{
-          pre({ children }) {
-            if (React.isValidElement<{ className?: string; children?: React.ReactNode }>(children)) {
-              return (
-                <CodeBlock className={children.props.className}>
-                  {children.props.children}
-                </CodeBlock>
-              );
-            }
-            return <pre className="md-pre">{children}</pre>;
-          },
-          code({ className, children, ...rest }) {
-            const text = typeof children === 'string' ? children.trim() : '';
-            if (!className && text && SINGLE_WINDOWS_PATH_RE.test(text)) {
-              return <LocalPathChip fullPath={text} />;
-            }
-            return (
-              <code className={className} {...rest}>
-                {children}
-              </code>
-            );
-          },
-          p({ children }) {
-            return <p>{renderTextWithLocalPaths(children)}</p>;
-          },
-          li({ children }) {
-            return <li>{renderTextWithLocalPaths(children)}</li>;
-          },
-          a({ href, children }) {
-            return (
-              <a
-                href={href}
-                onClick={(e) => {
-                  e.preventDefault();
-                  if (href) {
-                    window.desktopAPI?.openExternal(href);
-                  }
-                }}
-              >
-                {children}
-              </a>
-            );
-          },
-        }}
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={REHYPE_PLUGINS}
+        components={MD_COMPONENTS}
       >
         {content}
       </ReactMarkdown>

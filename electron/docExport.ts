@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,12 +17,21 @@ export function getDesktopDir(): string {
   return os.homedir();
 }
 
+const WIN_RESERVED_BASENAME_RE = /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i;
+
 export function sanitizeFileName(name: string): string {
-  const cleaned = name
+  let cleaned = name
     .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
     .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80)
+    .replace(/[. ]+$/g, '')
     .trim();
-  return cleaned.slice(0, 80) || `export-${Date.now()}`;
+  if (!cleaned) return `export-${Date.now()}`;
+  if (WIN_RESERVED_BASENAME_RE.test(cleaned)) {
+    cleaned = `_${cleaned}`;
+  }
+  return cleaned;
 }
 
 export function getUniqueFilePath(desiredPath: string): string {
@@ -71,7 +80,7 @@ function buildCandidatePaths(desiredPath: string): string[] {
   return list;
 }
 
-function publishExclusiveFile(desiredPath: string, tmpFilePath: string): string {
+export function publishExclusiveFile(desiredPath: string, tmpFilePath: string): string {
   const dir = path.dirname(desiredPath);
   const ext = path.extname(desiredPath);
   const base = path.basename(desiredPath, ext);
@@ -103,7 +112,7 @@ function publishExclusiveFile(desiredPath: string, tmpFilePath: string): string 
   throw new Error(`无法为 ${desiredPath} 分配唯一目标文件名`);
 }
 
-function publishAtomicBuffer(destPath: string, buf: Buffer): string {
+export function publishAtomicBuffer(destPath: string, buf: Buffer): string {
   if (!buf || buf.length === 0) {
     throw new Error('生成的文件内容为空');
   }
@@ -138,9 +147,15 @@ function publishAtomicBuffer(destPath: string, buf: Buffer): string {
         try {
           const fd = fs.openSync(candidate, 'wx');
           try {
-            fs.writeFileSync(fd, buf);
-          } finally {
-            fs.closeSync(fd);
+            try {
+              fs.writeFileSync(fd, buf);
+            } finally {
+              fs.closeSync(fd);
+            }
+          } catch (writeError) {
+            // Only remove the new file acquired through this call's exclusive open.
+            try { fs.unlinkSync(candidate); } catch { /* preserve the original error */ }
+            throw writeError;
           }
           try {
             fs.unlinkSync(tmpPath);
@@ -165,6 +180,30 @@ function publishAtomicBuffer(destPath: string, buf: Buffer): string {
   }
 }
 
+export function terminateToolProcess(child: ChildProcess): void {
+  let attempted = false;
+  const fallbackKill = () => {
+    if (attempted || child.exitCode != null || child.signalCode != null) return;
+    attempted = true;
+    try { child.kill(); } catch { /* the process may already be gone */ }
+  };
+  if (child.pid && process.platform === 'win32') {
+    try {
+      const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+        timeout: 1500,
+      });
+      killer.once('error', fallbackKill);
+      killer.once('close', (code) => { if (code !== 0) fallbackKill(); });
+      return;
+    } catch {
+      // fall through
+    }
+  }
+  fallbackKill();
+}
+
 function runBrowserPdfAsync(
   browser: string,
   args: string[],
@@ -178,13 +217,17 @@ function runBrowserPdfAsync(
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    const finish = (status: number | null, error?: Error) => {
+      clearTimeout(timer);
+      if (deadline) clearTimeout(deadline);
+      resolve({ status, stderr: error?.message || stderr, stdout, timedOut });
+    };
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        child.kill();
-      } catch {
-        // ignore
-      }
+      // A descendant can retain the stdout handle even after the browser exits.
+      deadline = setTimeout(() => finish(null), 2000);
+      terminateToolProcess(child);
     }, timeoutMs);
 
     child.stdout?.on('data', (d: Buffer) => {
@@ -193,14 +236,8 @@ function runBrowserPdfAsync(
     child.stderr?.on('data', (d: Buffer) => {
       stderr += d.toString('utf-8');
     });
-    child.on('error', (err) => {
-      clearTimeout(timer);
-      resolve({ status: -1, stderr: err.message, stdout, timedOut });
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      resolve({ status: code, stderr, stdout, timedOut });
-    });
+    child.on('error', (err) => finish(-1, err));
+    child.on('close', (code) => finish(code));
   });
 }
 
@@ -230,17 +267,20 @@ export function findChromiumBrowser(): string | null {
   return null;
 }
 
+const XML_ENTITIES: Record<string, string> = { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' };
 export function decodeXmlEntities(xmlText: string): string {
-  return xmlText
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'");
+  return xmlText.replace(/&(lt|gt|quot|apos|amp|#x[0-9a-fA-F]+|#\d+);/g, (original, key: string) => {
+    if (key[0] !== '#') return XML_ENTITIES[key];
+    const cp = key[1] === 'x' ? parseInt(key.slice(2), 16) : parseInt(key.slice(1), 10);
+    const valid = cp === 9 || cp === 10 || cp === 13 || (cp >= 32 && cp < 0xd800) ||
+      (cp >= 0xe000 && cp <= 0xfffd) || (cp >= 0x10000 && cp <= 0x10ffff);
+    return valid ? String.fromCodePoint(cp) : original;
+  });
 }
 
 export function escapeXml(raw: string): string {
   return raw
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/g, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -313,15 +353,19 @@ export async function exportPdfFile(
 
   const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const tmpHtml = path.join(os.tmpdir(), `claude-export-${stamp}.html`);
+  const tmpProfileDir = path.join(os.tmpdir(), `claude-pdf-profile-${stamp}`);
   const tmpPdf = `${destPath}.tmp-${stamp}.pdf`;
-  fs.writeFileSync(tmpHtml, fullHtml, 'utf-8');
-
   try {
+    fs.mkdirSync(tmpProfileDir, { recursive: true });
+    fs.writeFileSync(tmpHtml, fullHtml, 'utf-8');
     const fileUrl = pathToFileURL(tmpHtml).href;
     const proc = await runBrowserPdfAsync(
       browser,
       [
         '--headless=new',
+        `--user-data-dir=${tmpProfileDir}`,
+        '--no-first-run',
+        '--no-default-browser-check',
         '--disable-gpu',
         '--disable-extensions',
         '--no-pdf-header-footer',
@@ -377,6 +421,13 @@ export async function exportPdfFile(
     }
     try {
       if (fs.existsSync(tmpPdf)) fs.unlinkSync(tmpPdf);
+    } catch {
+      // ignore cleanup error
+    }
+    try {
+      if (fs.existsSync(tmpProfileDir)) {
+        fs.rmSync(tmpProfileDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 80 });
+      }
     } catch {
       // ignore cleanup error
     }
@@ -448,7 +499,7 @@ function inlineTokensToWordRuns(tokens: Token[] | undefined, inherited: DocxRunS
       }
       case 'codespan': {
         const t = tok as Tokens.Codespan;
-        out.push(makeWordRun(decodeXmlEntities(t.text), { ...inherited, code: true }));
+        out.push(makeWordRun(t.text, { ...inherited, code: true }));
         break;
       }
       case 'link': {
@@ -763,18 +814,24 @@ export function exportExcelFile(
     }
     const destPath = resolveExportDestPath(title, '.xlsx', outputPath);
     const wb = XLSX.utils.book_new();
-    const usedNames = new Set<string>();
+    const usedNamesLower = new Set<string>();
+    const sheetDisplayNames: string[] = [];
 
     sheets.forEach((sheet, idx) => {
-      let rawName = (sheet.name || `Sheet${idx + 1}`).replace(/[:\\/?*[\]]/g, '_').trim();
-      if (!rawName) rawName = `Sheet${idx + 1}`;
-      rawName = rawName.slice(0, 28);
-      let finalName = rawName;
+      const rawName = (sheet.name || '')
+        .replace(/[:\\/?*[\]\x00-\x1F]/g, '_')
+        .replace(/^[\s']+|[\s']+$/g, '') || `Sheet${idx + 1}`;
+      const nameWithSuffix = (tail: string) => {
+        const stem = rawName.slice(0, 31 - tail.length).replace(/[\uD800-\uDBFF]$/, '').replace(/[\s']+$/, '');
+        return stem + tail;
+      };
+      let finalName = nameWithSuffix('');
       let suffix = 2;
-      while (usedNames.has(finalName)) {
-        finalName = `${rawName}_${suffix++}`;
+      while (usedNamesLower.has(finalName.toLowerCase())) {
+        finalName = nameWithSuffix('_' + suffix++);
       }
-      usedNames.add(finalName);
+      usedNamesLower.add(finalName.toLowerCase());
+      sheetDisplayNames.push(finalName);
 
       const matrix: unknown[][] = [];
       if (Array.isArray(sheet.headers) && sheet.headers.length > 0) {
@@ -810,7 +867,7 @@ export function exportExcelFile(
       ok: true,
       path: finalPath,
       sizeKb,
-      message: `Excel 表格 (.xlsx) 已导出成功：\n路径：${finalPath}\n工作表数：${sheets.length}（${[...usedNames].join(', ')}）\n大小：${sizeKb} KB`,
+      message: `Excel 表格 (.xlsx) 已导出成功：\n路径：${finalPath}\n工作表数：${sheets.length}（${sheetDisplayNames.join(', ')}）\n大小：${sizeKb} KB`,
     };
   } catch (err) {
     return {

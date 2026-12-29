@@ -4,9 +4,10 @@
   "description": "Minimalist Agent-style desktop frontend for local Claude Code CLI",
   "main": "dist-electron/main.cjs",
   "scripts": {
+    "test": "node tests/desktop-regression-v8.cjs .",
     "dev:renderer": "vite",
     "build:renderer": "vite build",
-    "build:electron": "esbuild electron/main.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/main.cjs && esbuild electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/preload.cjs && esbuild electron/snipperPreload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/snipper-preload.cjs && esbuild electron/mcpServer.ts --bundle --platform=node --format=cjs --outfile=dist-electron/mcp-server.cjs",
+    "build:electron": "esbuild electron/main.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/main.cjs && esbuild electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/preload.cjs && esbuild electron/snipperPreload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/snipper-preload.cjs && esbuild electron/mcpServer.ts --bundle --platform=node --format=cjs --minify --outfile=dist-electron/mcp-server.cjs",
     "build": "npm run build:renderer && npm run build:electron",
     "dist": "npm run build && electron-builder --win",
     "start": "electron .",

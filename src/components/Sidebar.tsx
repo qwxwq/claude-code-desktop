@@ -5,6 +5,7 @@ import {
   MessageSquare,
   Moon,
   PanelLeftClose,
+  Pencil,
   Pin,
   Plus,
   Search,
@@ -46,11 +47,27 @@ function formatRelativeTime(ts: number): string {
 function sessionMatchesQuery(session: Session, q: string): boolean {
   if (session.title.toLowerCase().includes(q)) return true;
   if (session.draftText && session.draftText.toLowerCase().includes(q)) return true;
+  if (session.draftQuote && session.draftQuote.toLowerCase().includes(q)) return true;
   if (session.cwd && session.cwd.toLowerCase().includes(q)) return true;
+  for (const att of session.draftAttachments || []) {
+    if (att.name.toLowerCase().includes(q) || att.path.toLowerCase().includes(q)) return true;
+  }
   for (const m of session.messages || []) {
     if (m.text && m.text.toLowerCase().includes(q)) return true;
+    if (m.quote && m.quote.toLowerCase().includes(q)) return true;
+    if (m.error && m.error.toLowerCase().includes(q)) return true;
+    for (const att of m.attachments || []) {
+      if (att.name.toLowerCase().includes(q) || att.path.toLowerCase().includes(q)) return true;
+    }
     for (const b of m.blocks || []) {
-      if (b.type === 'text' && b.text.toLowerCase().includes(q)) return true;
+      if ((b.type === 'text' || b.type === 'thinking') && b.text.toLowerCase().includes(q)) {
+        return true;
+      }
+      if (b.type === 'tool_use') {
+        if (b.name.toLowerCase().includes(q)) return true;
+        if (b.result && b.result.toLowerCase().includes(q)) return true;
+        if (b.rawInputJson && b.rawInputJson.toLowerCase().includes(q)) return true;
+      }
     }
   }
   return false;
@@ -72,7 +89,7 @@ function getDisplaySessionTitle(session: Session): { label: string; isDraft: boo
   return { label: session.title, isDraft: false };
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({
+export const Sidebar: React.FC<SidebarProps> = React.memo(({
   sessions,
   activeSessionId,
   runningSessions,
@@ -203,6 +220,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
             return (
               <div
                 key={session.id}
+                role="button"
+                tabIndex={isEditing ? -1 : 0}
                 className={`session-item ${isActive ? 'active' : ''} ${isEditing ? 'is-editing' : ''} ${
                   session.pinned ? 'is-pinned' : ''
                 }`}
@@ -212,6 +231,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 onDoubleClick={(e) => {
                   e.stopPropagation();
                   startRename(session);
+                }}
+                onKeyDown={(e) => {
+                  if (isEditing || e.target !== e.currentTarget) return;
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelectSession(session.id);
+                  } else if (e.key === 'F2') {
+                    e.preventDefault();
+                    startRename(session);
+                  }
                 }}
               >
                 {isRunning ? (
@@ -263,6 +292,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       {formatRelativeTime(session.updatedAt)}
                     </span>
                     <div className="session-actions">
+                      <button
+                        type="button"
+                        className="session-act-btn"
+                        title="重命名会话 (双击或 F2)"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          startRename(session);
+                        }}
+                      >
+                        <Pencil size={11.5} />
+                      </button>
                       <button
                         type="button"
                         className={`session-act-btn ${session.pinned ? 'is-active' : ''}`}
@@ -317,4 +357,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
     </aside>
   );
-};
+});
+
+Sidebar.displayName = 'Sidebar';
