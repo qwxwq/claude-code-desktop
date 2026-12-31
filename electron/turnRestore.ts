@@ -4,6 +4,8 @@ import path from 'node:path';
 import type { TurnFileChange } from '../src/types';
 import type { SavedChange, TurnRecord } from './turnArchive';
 import { fileStamp, readRootIdentity, safeWorkspaceFile, verifyRootIdentity, type FileStamp } from './turnScan';
+import { backupRoot, checkFolder, type ReserveBackup } from './turnBackups';
+import { writePrivate } from './turnGuard';
 
 const missing = (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ENOENT';
 const conflict = '文件已在本轮结束后改变，已阻止覆盖。';
@@ -45,22 +47,9 @@ async function matches(file: string, bytes: Buffer, expected?: FileStamp, moved 
   }
 }
 
-export function backupRoot(record: TurnRecord, userData: string) {
-  // Keep the real file on its original volume. An editor that still has an open
-  // handle can write after the last guard, so a copied byte buffer is insufficient.
-  return path.parse(userData).root.toLowerCase() === path.parse(record.root).root.toLowerCase()
-    ? path.join(userData, 'claude-code-desktop', 'restore-backups', record.id)
-    : path.join(record.root, '.claude-restore-' + record.id);
-}
-
-async function checkFolder(dir: string) {
-  const stat = await fs.lstat(dir);
-  const normalize = (p: string) => process.platform === 'win32' ? p.toLowerCase() : p;
-  if (!stat.isDirectory() || stat.isSymbolicLink() ||
-      normalize(await fs.realpath(dir)) !== normalize(dir)) throw new Error(blocked);
-}
 
 export async function findBackups(record: TurnRecord, userData: string): Promise<string[]> {
+  if (record.privateMode) return [];
   const dir = backupRoot(record, userData);
   try {
     await checkFolder(dir);
@@ -68,22 +57,6 @@ export async function findBackups(record: TurnRecord, userData: string): Promise
   } catch { return []; }
 }
 
-async function prepareBackup(record: TurnRecord, userData: string) {
-  const dir = backupRoot(record, userData);
-  if (path.dirname(dir) === record.root) {
-    // A project on a different drive needs a local directory. Refuse preexisting
-    // redirects, and keep the originals out of ordinary Git additions.
-    await fs.mkdir(dir, { mode: 0o700 }).catch(err => { if (err.code !== 'EEXIST') throw err; });
-    await checkFolder(dir);
-    const ignore = path.join(dir, '.gitignore');
-    await fs.writeFile(ignore, '*\n', { flag: 'wx' }).catch(err => { if (err.code !== 'EEXIST') throw err; });
-    if (!await matches(ignore, Buffer.from('*\n'))) throw new Error(blocked);
-  } else {
-    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-    await checkFolder(dir);
-  }
-  return dir;
-}
 
 // Missing parents may only be recreated when the ending scan also saw them
 // missing. Do not silently follow a directory that appeared after that scan.
@@ -146,17 +119,39 @@ export async function inspectFile(record: TurnRecord, item: SavedChange, exclude
   }
 }
 
+function markRecreated(record: TurnRecord, item: SavedChange, created: Map<string, string>) {
+  item.recreated = true;
+  for (const sibling of record.files) {
+    if (!sibling.parents || sibling.after !== null) continue;
+    const parts = sibling.path.split('/');
+    sibling.parents = sibling.parents.map((id, i) =>
+      id ?? created.get(path.join(record.root, ...parts.slice(0, i + 1))) ?? null);
+  }
+}
+
 // Move aside the *actual* current file and recheck its bytes. Publish with link(),
 // which fails if another editor created the destination during the operation.
 // Never use an overwriting rename or a checkout against the repository index.
-export async function restoreFile(record: TurnRecord, item: SavedChange, excluded: string[]) {
+export async function restoreFile(record: TurnRecord, item: SavedChange, excluded: string[],
+  reserve: ReserveBackup | undefined, stillLive: () => boolean) {
   const check = await inspectFile(record, item, excluded);
   if (check.state !== 'ready') throw new Error(check.reason || '文件状态已变化，请刷新。');
   const created = new Map<string, string>();
   const validate = () => validatePath(record, item, excluded, created);
+  if (!stillLive()) throw new Error('快照已失效，未执行恢复。');
   const dest = await validatePath(record, item, excluded, created, item.after === null);
   const folder = path.dirname(dest);
-  const backup = item.after !== null ? await prepareBackup(record, excluded[0]) : undefined;
+  if (record.privateMode) {
+    await validate();
+    const parent = folder === record.root ? record.rootIdentity : item.parents?.at(-1) ?? created.get(folder);
+    if (!parent) throw new Error(blocked);
+    await writePrivate(dest, savedBytes(item.before), savedBytes(item.after), item.stamp, stillLive, parent);
+    if (item.after === null) markRecreated(record, item, created);
+    return;
+  }
+  const reservation = item.after !== null ? await reserve?.(item) : undefined;
+  if (item.after !== null && !reservation) throw new Error('无法安全保留备份，未执行恢复。');
+  const backup = reservation?.folder;
   // Electron's Win32 mkdtemp fails at 248 characters. An exclusive mkdir uses
   // libuv's long-path support and still refuses a pre-existing staging folder.
   const staging = path.join(backup || folder, '.claude-restore-' + randomUUID());
@@ -186,30 +181,30 @@ export async function restoreFile(record: TurnRecord, item: SavedChange, exclude
       await fs.link(copy, dest);
       published = true;
       if (item.after === null) {
-        item.recreated = true;
-        // Other deleted files may share the same removed folder. Accept only
-        // directories created by this restore, never an external replacement.
-        for (const sibling of record.files) {
-          if (!sibling.parents || sibling.after !== null) continue;
-          const parts = sibling.path.split('/');
-          sibling.parents = sibling.parents.map((id, i) =>
-            id ?? created.get(path.join(record.root, ...parts.slice(0, i + 1))) ?? null);
-        }
+        markRecreated(record, item, created);
       }
     } else {
       const replacement = await fs.lstat(dest).catch(err => { if (!missing(err)) throw err; });
       if (replacement) throw new Error(conflict);
     }
-    if (moved && backup) {
+    if (moved && backup && reservation) {
       // Writers holding an open handle can still change the moved file.
       if (!await matches(held, savedBytes(item.after)!, item.stamp, true)) throw new Error(conflict);
       // Keep the very same file alive even when an open handle writes during unlink.
       // The random suffix also prevents a retry from ever overwriting a backup.
       const suffix = path.basename(staging).slice(-6);
       const label = item.path.replace(/\//g, '__').slice(-135);
-      await fs.link(held, path.join(backup, suffix + '-' + label));
+      const original = path.join(backup, suffix + '-' + label);
+      await fs.link(held, original);
       await fs.unlink(held);
       moved = false;
+      try {
+        await reservation.complete(original, savedBytes(item.after)!);
+      } catch {
+        // The operation succeeded. An unregistered copy is always protected,
+        // including when an editor wrote to its open handle during unlink.
+        return '原件已保留但无法验证或登记，不会自动清理。';
+      }
     }
   } catch (err) {
     if (moved && !published) {

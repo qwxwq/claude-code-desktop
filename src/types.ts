@@ -29,6 +29,30 @@ export interface StorageStats {
   tempCapturesBytes: number;
 }
 
+export interface RestoreStorage {
+  cleanupToken: string;
+  backupBytes: number;
+  backupCount: number;
+  protectedCount: number;
+  protectedBytes: number;
+  managedCount: number;
+  managedBytes: number;
+  snapshotBytes: number;
+  snapshotCount: number;
+  maxBytes: number;
+  maxFiles: number;
+  retentionDays: number;
+  directories: string[];
+  incomplete: boolean;
+}
+
+export interface RestoreCleanup {
+  removed: number;
+  freedBytes: number;
+  skipped: number;
+  stats: RestoreStorage;
+}
+
 export interface AppSettings {
   claudePath: string;
   defaultPermissionMode: PermissionMode;
@@ -125,6 +149,7 @@ export interface TurnFileChange {
 }
 
 export interface TurnReviewDetail {
+  privateMode?: boolean;
   backupTarget: string;
   backupDirs?: string[];
   root: string;
@@ -145,6 +170,7 @@ export interface TurnDiff {
 }
 
 export interface TurnRestoreReport {
+  warnings?: string[];
   backupDirs?: string[];
   restored: string[];
   failures: Array<{ path: string; reason: string }>;
@@ -323,6 +349,7 @@ export interface DesktopAPI {
   getTurnReview: (id: string) => Promise<TurnReviewDetail>;
   getTurnDiff: (id: string, fileId: string) => Promise<TurnDiff>;
   restoreTurnFiles: (id: string, fileIds: string[], manualPath?: string) => Promise<TurnRestoreReport>;
+  savePrivateTurnCopy: (id: string, fileId: string) => Promise<boolean>;
   getAppInfo: () => Promise<{
     defaultCwd: string;
     binary: ClaudeBinaryInfo;
@@ -371,6 +398,8 @@ export interface DesktopAPI {
     markdown: string;
   }) => Promise<{ ok: boolean; path?: string; error?: string }>;
   getStorageStats: () => Promise<StorageStats>;
+  getRestoreStorage: () => Promise<RestoreStorage>;
+  cleanupRestoreBackups: (token: string) => Promise<RestoreCleanup>;
   cleanupMediaCache: (extraReferencedPaths?: string[]) => Promise<{
     removedFiles: number;
     freedBytes: number;

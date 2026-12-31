@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  FolderOpen,
   HardDrive,
   Keyboard,
   Plus,
@@ -17,6 +18,7 @@ import type {
   CustomSlashCommand,
   EffortLevel,
   PermissionMode,
+  RestoreStorage,
   StorageStats,
 } from '../types';
 
@@ -68,8 +70,131 @@ const EFFORT_OPTIONS: { value: EffortLevel; label: string }[] = [
 
 function formatSize(bytes: number): string {
   if (!bytes || bytes <= 0) return '0 KB';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function RestoreStoragePanel() {
+  const [stats, setStats] = useState<RestoreStorage>();
+  const [refresh, setRefresh] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [cleaning, setCleaning] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+  const confirm = useRef<HTMLDialogElement>(null);
+
+  useEffect(() => {
+    let current = true;
+    setLoading(true);
+    setError('');
+    setNotice('');
+    window.desktopAPI.getRestoreStorage().then(
+      value => { if (current) setStats(value); },
+      () => {
+        if (!current) return;
+        setStats(undefined);
+        setError('无法读取备份占用，请刷新重试。');
+      }
+    ).finally(() => { if (current) setLoading(false); });
+    return () => { current = false; };
+  }, [refresh]);
+
+  async function clean() {
+    if (!confirm.current?.open || !stats?.managedCount || loading || cleaning) return;
+    setCleaning(true);
+    setNotice('');
+    setError('');
+    try {
+      const result = await window.desktopAPI.cleanupRestoreBackups(stats.cleanupToken);
+      setStats(result.stats);
+      setNotice(`已清理 ${result.removed} 个备份，释放 ${formatSize(result.freedBytes)}，跳过 ${result.skipped} 个。`);
+    } catch (error) {
+      setStats(undefined);
+      setError(String(error).includes('备份列表已变化') ? '备份列表已变化，已取消清理。请刷新后重新确认。'
+        : '无法确认清理结果，请刷新核对剩余备份。');
+    } finally {
+      confirm.current?.close();
+      setCleaning(false);
+    }
+  }
+
+  const busy = loading || cleaning;
+  return (
+    <section className="restore-storage" aria-label="文件恢复与备份">
+      <header>
+        <h3>文件恢复与备份</h3>
+        <button type="button" className="icon-btn" aria-label="刷新备份占用" title="刷新备份占用"
+          disabled={busy} onClick={() => setRefresh(n => n + 1)}>
+          <RefreshCw size={14} className={loading ? 'spin' : ''} />
+        </button>
+      </header>
+      {loading && !stats && <p className="field-hint" role="status">正在统计快照和恢复备份…</p>}
+      {stats && (
+        <>
+          <div className="storage-grid">
+            <div className="storage-card">
+              <div className="storage-card-label">恢复备份总量 · {stats.backupCount} 个</div>
+              <div className="storage-card-val">{formatSize(stats.backupBytes)}</div>
+              <div className="storage-card-sub">已登记 {stats.managedCount} 个 · {formatSize(stats.managedBytes)}</div>
+            </div>
+            <div className="storage-card">
+              <div className="storage-card-label">其中受保护 · {stats.protectedCount} 个</div>
+              <div className="storage-card-val">{formatSize(stats.protectedBytes)}</div>
+              <div className="storage-card-sub">旧版、已改写或无法核实，需手动检查</div>
+            </div>
+            <div className="storage-card">
+              <div className="storage-card-label">磁盘快照 · {stats.snapshotCount} 份</div>
+              <div className="storage-card-val">{formatSize(stats.snapshotBytes)}</div>
+              <div className="storage-card-sub">用于审阅差异，单独保留</div>
+            </div>
+          </div>
+          <p className="field-hint">
+            已登记的普通备份在 {stats.retentionDays} 天后自动清理，仅处理未改动且未占用的文件。
+            达到 {formatSize(stats.maxBytes)} 或 {stats.maxFiles} 个文件上限时暂停新增普通备份。私密会话的新备份仅保存在内存中。
+          </p>
+          {stats.incomplete && (
+            <p className="restore-storage-warning" role="alert">部分目录无法读取，实际占用可能高于统计值。请检查磁盘连接和目录权限。</p>
+          )}
+          <details>
+            <summary>查看备份目录（{stats.directories.length}）</summary>
+            <p className="field-hint">无法自动发现旧版未登记的跨盘备份。请在原项目目录中检查 <code>.claude-restore-*</code>。</p>
+            <div className="restore-storage-folders">
+              {stats.directories.map(dir => (
+                <button key={dir} type="button" title={dir} onClick={() => {
+                  setError('');
+                  void window.desktopAPI.openFolderInExplorer(dir).catch(() => setError('无法打开备份目录，请检查路径。'));
+                }}>
+                  <FolderOpen size={14} /><bdi dir="ltr">{dir}</bdi>
+                </button>
+              ))}
+            </div>
+          </details>
+          <div className="storage-actions-row">
+            <button type="button" className="btn-secondary restore-cleanup" disabled={busy || !stats.managedCount}
+              onClick={() => confirm.current?.showModal()}>
+              <Trash2 size={13} />清理已登记的普通备份
+            </button>
+            {notice && <span className="storage-clean-notice" role="status">{notice}</span>}
+          </div>
+          <dialog ref={confirm} aria-labelledby="restore-clean-title" className="restore-clean-confirm"
+            onKeyDown={event => event.stopPropagation()} onCancel={event => { if (cleaning) event.preventDefault(); }}>
+            <h3 id="restore-clean-title">永久删除已登记的普通备份？</h3>
+            <p>当前已登记 {stats.managedCount} 个，共 {formatSize(stats.managedBytes)}。清理包括未到期的原件，删除后无法从这些备份找回。</p>
+            <p>会跳过已改动、占用或无法核实的文件。工作区文件、受保护备份、审阅快照和截图不受影响。</p>
+            <div className="modal-footer">
+              <button type="button" className="btn-secondary" disabled={cleaning} onClick={() => confirm.current?.close()}>取消</button>
+              <button type="button" className="btn-secondary restore-clean-commit" disabled={busy} onClick={() => void clean()}>
+                {cleaning ? '清理中…' : '确认永久删除'}
+              </button>
+            </div>
+          </dialog>
+        </>
+      )}
+      {error && <p className="restore-storage-warning" role="alert">{error}</p>}
+    </section>
+  );
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -526,9 +651,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           {tab === 'storage' && (
             <div className="settings-subpanel">
-              <p className="field-hint">
-                会话数据已升级为<strong>按会话独立分文件 + 紧凑序列化存储</strong>，删除会话或历史截图后可在此一键回收未被引用的孤立缓存图片，释放磁盘空间。
-              </p>
+              <RestoreStoragePanel />
+              <h3 className="storage-media-heading">会话与截图</h3>
 
               {stats ? (
                 <div className="storage-grid">

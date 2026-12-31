@@ -36,10 +36,18 @@ export async function prepareReviewSmoke(protection: SnapshotProtection) {
   const dir = path.join(profile, 'claude-code-desktop', 'turns');
   const archive = summary?.id && path.join(dir, summary.id + '.bin');
   await write('d.txt', 'external change');
+  const client = new TurnReviews(profile, protection);
+  const secret = file('private');
+  await fs.mkdir(secret);
+  await write('private/secret.txt', 'private draft');
+  const privateCap = client.begin({ cwd: secret, sessionId: 'smoke-private', ephemeral: true });
+  await client.capture(privateCap);
+  await write('private/secret.txt', 'private edit');
+  const privateSummary = await client.finish(privateCap);
   return {
     // Hand IPC a fresh instance with empty memory caches so the dialog has to decrypt from disk.
-    reviews: new TurnReviews(profile, protection),
-    summary,
+    reviews: client,
+    summary, privateSummary,
     async check(win: BrowserWindow) {
       try {
         if (!summary || summary.modified !== 2 || summary.added !== 3 || summary.deleted !== 1) {
@@ -107,14 +115,55 @@ export async function prepareReviewSmoke(protection: SnapshotProtection) {
             click('.turn-review-open');
             await wait(() => q('.tr-backup-dir') && q('.turn-review-batch').disabled, 'backups after reopen');
             click('.turn-review-dialog [aria-label="关闭"]');
+            await wait(() => !q('.turn-review-dialog'), 'close review');
+            document.querySelectorAll('.turn-review-open')[1].click();
+            await wait(() => q('.tr-private-note') && q('.turn-review-save-copy'), 'private mode');
+            if (q('.tr-backups')) throw Error('Private review exposed a backup folder');
+            click('.turn-review-one');
+            await wait(() => q('.tr-manual-path'), 'confirm private');
+            const privateInput = q('.tr-manual-path');
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(privateInput, 'secret.txt');
+            privateInput.dispatchEvent(new Event('input', { bubbles: true }));
+            await wait(() => !q('.turn-review-commit').disabled, 'private confirmation');
+            click('.turn-review-commit');
+            await wait(() => q('.tr-report')?.textContent.includes('已恢复 1') &&
+              q('.turn-review-one').disabled && q('.turn-review-save-copy'), 'private restored');
+            if (q('.tr-backups')) throw Error('Unexpected private backups');
+            click('.turn-review-dialog [aria-label="关闭"]');
+            await wait(() => !q('.turn-review-dialog'), 'close private');
+            click('.settings-trigger-btn');
+            await wait(() => q('.modal-tab'), 'settings');
+            Array.from(document.querySelectorAll('.modal-tab')).find(e => e.textContent.includes('存储')).click();
+            await wait(() => q('.restore-cleanup:not(:disabled)'), 'registered backups');
+            click('.restore-cleanup');
+            await wait(() => q('.restore-clean-confirm[open]'), 'cleanup dialog');
+            click('.restore-clean-confirm .modal-footer button');
+            await wait(() => !q('.restore-clean-confirm[open]'), 'cleanup cancel');
+            const stats = await window.desktopAPI.getRestoreStorage();
+            if (stats.managedCount !== 3 || stats.backupCount !== 3 || stats.snapshotCount !== 1) {
+              throw Error('Unexpected restore storage counts: ' + JSON.stringify(stats));
+            }
+            click('.restore-cleanup');
+            await wait(() => q('.restore-clean-confirm[open]'), 'cleanup again');
+            click('.restore-clean-commit');
+            await wait(() => q('.restore-storage .storage-clean-notice')?.textContent.includes('已清理 3') &&
+              q('.restore-cleanup').disabled, 'confirmed cleanup');
+            click('.modal-header .icon-btn');
           })()
         `);
         const text = (name: string) => fs.readFile(file(name), 'utf8');
-        return (await text('a.txt')) === 'original line\n' &&
+        const final = await client.storage();
+        return final.snapshotCount === 1 && final.backupCount === 0 &&
+          (await text('private/secret.txt')) === 'private draft' && (await fs.readdir(secret)).length === 1 &&
+          (await text('a.txt')) === 'original line\n' &&
           !(await fs.readdir(cwd)).includes('b.txt') &&
           !(await fs.readdir(cwd)).includes('e.txt') && (await text('mine.txt')) === 'user created' &&
           (await text('c.txt')) === 'keep deleted file' && (await text('d.txt')) === 'external change';
       } finally {
+        client.forgetPrivate('smoke-private');
+        await fs.unlink(file('private/secret.txt')).catch(() => {});
+        await fs.rmdir(secret).catch(() => {});
+        await fs.rmdir(path.join(profile, 'claude-code-desktop', 'restore-receipts')).catch(() => {});
         for (const name of ['a.txt', 'b.txt', 'c.txt', 'd.txt', 'e.txt', 'mine.txt']) await fs.unlink(file(name)).catch(() => {});
         const backups = path.join(profile, 'claude-code-desktop', 'restore-backups');
         if (summary?.id) {

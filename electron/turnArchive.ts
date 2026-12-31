@@ -13,6 +13,7 @@ export type SavedChange = Omit<TurnFileChange, 'state' | 'reason'> & {
 };
 
 export interface TurnRecord {
+  privateMode: boolean;
   id: string;
   sessionId: string;
   root: string;
@@ -57,9 +58,8 @@ export class TurnArchive {
     }
   }
 
-  async save(record: TurnRecord, privateMode: boolean) {
-    if (privateMode) {
-      record.warnings.push('私密会话的快照仅保留在内存中，关闭会话或退出后失效。');
+  async save(record: TurnRecord) {
+    if (record.privateMode) {
       this.keepInMemory(record);
       return;
     }
@@ -90,7 +90,7 @@ export class TurnArchive {
       const bytes = await fs.readFile(file);
       if (!this.protection?.isEncryptionAvailable()) throw expired();
       const value = JSON.parse(this.protection.decryptString(bytes)) as TurnRecord;
-      if (value.id !== id || !Array.isArray(value.files) || !path.isAbsolute(value.root)) throw expired();
+      if (value.privateMode || value.id !== id || !Array.isArray(value.files) || !path.isAbsolute(value.root)) throw expired();
       this.last = value;
       return value;
     } catch {
@@ -102,7 +102,7 @@ export class TurnArchive {
   // it was recreated, along with the identity of parents we had to recreate.
   // Keep private records memory-only and do not extend the archive lifetime.
   async noteRecreated(record: TurnRecord) {
-    if (this.memory.has(record.id) || !this.protection?.isEncryptionAvailable()) return;
+    if (record.privateMode || this.memory.has(record.id) || !this.protection?.isEncryptionAvailable()) return;
     const file = this.file(record.id);
     const pending = path.join(this.dir, randomUUID() + '.pending');
     try {
@@ -123,9 +123,13 @@ export class TurnArchive {
     }
   }
 
+  stillLive(record: TurnRecord) {
+    return !record.privateMode || this.memory.get(record.id) === record;
+  }
+
   forgetPrivate(sessionId: string) {
     for (const [id, record] of this.memory) {
-      if (record.sessionId === sessionId) this.memory.delete(id);
+      if (record.privateMode && record.sessionId === sessionId) this.memory.delete(id);
     }
   }
 

@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertTriangle, ChevronRight, FileDiff, FolderOpen, Loader2, RefreshCw, Undo2, X } from 'lucide-react';
+import { AlertTriangle, ChevronRight, FileDiff, FolderOpen, Loader2, RefreshCw, Save, Undo2, X } from 'lucide-react';
 import type { TurnDiff, TurnFileChange, TurnRestoreReport, TurnReviewDetail, TurnReviewSummary } from '../types';
 import '../styles/turnChanges.css';
 
@@ -90,9 +90,13 @@ function canSelect(file: TurnFileChange) {
   return file.state === 'ready' && file.verified === true;
 }
 
-function RestoreConfirm({ files, root, backupTarget, busy, close, commit }: {
+const privateRetention = '私密快照仅保存在内存中。关闭会话、退出应用或因容量限制被清理后，快照即失效。';
+const backupRetention = '系统会在 14 天后自动清理经核实未变动的备份，也可在「设置 → 存储与清理」中提前清理。旧版或修改过的备份需自行整理。';
+
+function RestoreConfirm({ files, root, privateMode, backupTarget, busy, close, commit }: {
   files: TurnFileChange[];
   root: string;
+  privateMode?: boolean;
   backupTarget: string;
   busy: boolean;
   close: () => void;
@@ -133,8 +137,14 @@ function RestoreConfirm({ files, root, backupTarget, busy, close, commit }: {
         </div>
       )}
       <p>文件将恢复到本轮开始时的状态。写入前会重新检查，跳过有冲突的文件。</p>
-      {(remove > 0 || replace > 0) && (
-        <p className="tr-backup-warning">移除或替换的原件将以明文保存在下方目录。私密会话也会保留，需自行清理。
+      {privateMode ? (
+        <p className="tr-backup-warning">
+          私密恢复不会在磁盘留存原件备份。{privateRetention}
+          {(remove > 0 || replace > 0) && '如需保留本轮结束时的内容，请先取消并逐个选择「另存本轮结束版」。'}
+          文件被占用或系统不支持安全恢复时，将跳过该文件。
+        </p>
+      ) : (remove > 0 || replace > 0) && (
+        <p className="tr-backup-warning">移除或替换的原件将以明文保存在下方目录。{backupRetention}
           <bdi dir="ltr" className="tr-root">{backupTarget}</bdi>
         </p>
       )}
@@ -159,7 +169,7 @@ function BackupFolders({ dirs }: { dirs: string[] }) {
   }
   return (
     <div className="tr-backups">
-      <strong>本机恢复备份</strong> · 原件以明文独立保留，需自行清理。
+      <strong>本机恢复备份</strong> · 原件以明文保存。{backupRetention}
       {error && <p role="alert" className="tr-warn">{error}</p>}
       {dirs.map(dir => (
         <div className="tr-backup-dir" key={dir}>
@@ -181,6 +191,8 @@ function ReviewDialog({ review, close }: { review: TurnReviewSummary; close: () 
   const [confirm, setConfirm] = useState<TurnFileChange[]>([]);
   const [loading, setLoading] = useState(true);
   const [restoring, setRestoring] = useState(false);
+  const [savingCopy, setSavingCopy] = useState(false);
+  const [copyResult, setCopyResult] = useState<{ fileId: string; error?: string }>();
   const [error, setError] = useState('');
   const [report, setReport] = useState<TurnRestoreReport>();
 
@@ -208,14 +220,32 @@ function ReviewDialog({ review, close }: { review: TurnReviewSummary; close: () 
   const ready = files.filter(f => f.state === 'ready');
   const verified = files.filter(canSelect);
   const batch = verified.filter(f => checked.has(f.id));
-  const dirs = [...new Set([...(report?.backupDirs ?? []), ...(detail?.backupDirs ?? [])])];
-  const busy = restoring || loading;
+  const dirs = detail && !detail.privateMode
+    ? [...new Set([...(report?.backupDirs ?? []), ...(detail.backupDirs ?? [])])]
+    : [];
+  const busy = restoring || loading || savingCopy;
 
   function refresh() {
     setError('');
+    setCopyResult(undefined);
     setLoading(true);
     setChecked(new Set());
     setRevision(n => n + 1);
+  }
+
+  async function saveCopy() {
+    if (busy || !current || !detail?.privateMode || current.afterBytes === null) return;
+    const fileId = current.id;
+    setCopyResult(undefined);
+    setSavingCopy(true);
+    try {
+      const saved = await window.desktopAPI.savePrivateTurnCopy(review.id, fileId);
+      if (saved) setCopyResult({ fileId });
+    } catch (err) {
+      setCopyResult({ fileId, error: '另存失败。' + errorText(err) });
+    } finally {
+      setSavingCopy(false);
+    }
   }
 
   // Keep Tab navigation short even for a turn with hundreds of files.
@@ -255,7 +285,7 @@ function ReviewDialog({ review, close }: { review: TurnReviewSummary; close: () 
   }
 
   return (
-    <Dialog className="turn-review-dialog" label="本轮文件变更" close={() => { if (!restoring) close(); }}>
+    <Dialog className="turn-review-dialog" label="本轮文件变更" close={() => { if (!restoring && !savingCopy) close(); }}>
       <header className="tr-bar">
         <FileDiff size={20} className="tr-accent" />
         <div className="tr-heading">
@@ -266,12 +296,17 @@ function ReviewDialog({ review, close }: { review: TurnReviewSummary; close: () 
           title="重新检查磁盘状态" aria-label="刷新文件状态">
           <RefreshCw size={16} className={loading ? 'spin' : ''} />
         </button>
-        <button className="tr-icon" disabled={restoring} onClick={close} title="关闭 (Esc)" aria-label="关闭">
+        <button className="tr-icon" disabled={restoring || savingCopy} onClick={close} title="关闭 (Esc)" aria-label="关闭">
           <X size={18} />
         </button>
       </header>
       {detail && (
         <div className="tr-scope">
+          {detail.privateMode && (
+            <p className="tr-private-note">
+              <strong>私密恢复不留原件备份。</strong>{privateRetention}如需保留，请另存副本。文件被占用或系统不支持安全恢复时会跳过该文件。
+            </p>
+          )}
           <span>仅比较工作目录内的文件。已核实表示内容与工具回执吻合，仍请核对是否包含你或其他程序的改动。</span>
           {detail.warnings.map((warning, i) => <p key={i} className="tr-warn">{warning}</p>)}
         </div>
@@ -282,6 +317,7 @@ function ReviewDialog({ review, close }: { review: TurnReviewSummary; close: () 
             已恢复 {report.restored.length} 个文件{report.failures.length > 0 && '，' + report.failures.length + ' 个未恢复'}
           </span>
           {report.failures.map(item => <p key={item.path}><bdi>{item.path}</bdi> · {item.reason}</p>)}
+          {report.warnings?.map(warning => <p key={warning} className="tr-warn">{warning}</p>)}
         </div>
       )}
       {dirs.length > 0 && <BackupFolders dirs={dirs} />}
@@ -346,11 +382,26 @@ function ReviewDialog({ review, close }: { review: TurnReviewSummary; close: () 
                 <strong title={current.path} dir="ltr">{current.path}</strong>
                 <div>本轮开始 {size(current.beforeBytes)} → 结束 {size(current.afterBytes)}</div>
               </div>
-              <button className="btn-secondary turn-review-one" disabled={busy || current.state !== 'ready'}
-                onClick={() => setConfirm([current])}>
-                <Undo2 size={14} />恢复此文件
-              </button>
+              <div className="tr-file-actions">
+                {detail.privateMode && current.afterBytes !== null && (
+                  <button className="btn-secondary turn-review-save-copy" type="button" disabled={busy}
+                    title="将本轮结束时的快照另存到你选择的位置，不覆盖已有文件。副本会在私密会话关闭后保留。"
+                    onClick={saveCopy}>
+                    {savingCopy ? <Loader2 className="spin" size={14} /> : <Save size={14} />}另存本轮结束版
+                  </button>
+                )}
+                <button className="btn-secondary turn-review-one" disabled={busy || current.state !== 'ready'}
+                  onClick={() => setConfirm([current])}>
+                  <Undo2 size={14} />恢复此文件
+                </button>
+              </div>
             </div>
+            {detail.privateMode && copyResult?.fileId === current.id && (
+              <p className={'tr-state tr-copy-result ' + (copyResult.error ? 'tr-warn' : 'tr-added')}
+                role={copyResult.error ? 'alert' : 'status'}>
+                {copyResult.error || '已另存本轮结束版。副本会在关闭私密会话后保留。'}
+              </p>
+            )}
             {current.state === 'ready' && current.verified !== true && (
               <p className="tr-state tr-warn">
                 来源未核实。这可能是你或其他程序的改动。请核对差异，仅可逐个恢复。
@@ -368,7 +419,7 @@ function ReviewDialog({ review, close }: { review: TurnReviewSummary; close: () 
       {detail && (
         <footer className="tr-footer">
           <span>
-            {busy ? (restoring ? '正在逐项恢复…' : '正在刷新…') :
+            {busy ? (savingCopy ? '正在另存副本…' : restoring ? '正在逐项恢复…' : '正在刷新…') :
               checked.size ? '已勾选 ' + checked.size + ' 个文件' :
               '批量恢复仅处理你勾选的已核实文件。'}
           </span>
@@ -380,7 +431,7 @@ function ReviewDialog({ review, close }: { review: TurnReviewSummary; close: () 
         </footer>
       )}
       {detail && confirm.length > 0 && (
-        <RestoreConfirm files={confirm} root={detail.root} backupTarget={detail.backupTarget}
+        <RestoreConfirm files={confirm} root={detail.root} privateMode={detail.privateMode} backupTarget={detail.backupTarget}
           busy={busy} close={() => setConfirm([])} commit={restore} />
       )}
     </Dialog>

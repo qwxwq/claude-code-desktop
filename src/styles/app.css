@@ -2917,6 +2917,90 @@ button {
   color: var(--ok);
 }
 
+.restore-storage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.restore-storage header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.restore-storage h3,
+.storage-media-heading {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.restore-storage .field-hint,
+.restore-storage details,
+.restore-storage-warning {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.restore-storage-warning { color: var(--warn); }
+.restore-storage summary {
+  width: fit-content;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.restore-storage-folders {
+  max-height: 128px;
+  overflow-y: auto;
+}
+
+.restore-storage-folders button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px;
+  border-radius: var(--radius-sm);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.restore-storage-folders button:hover { background: var(--bg-hover); }
+.restore-storage-folders svg { flex-shrink: 0; }
+.restore-clean-confirm {
+  margin: auto;
+  width: min(410px, calc(100vw - 48px));
+  padding: 20px;
+  color: var(--text-primary);
+  background: var(--bg-panel);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+  -webkit-app-region: no-drag;
+}
+
+.restore-clean-confirm::backdrop { background: rgba(12, 11, 10, 0.56); }
+.restore-clean-confirm p {
+  margin: 10px 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.restore-clean-confirm .restore-clean-commit {
+  color: var(--diff-del-text);
+  background: var(--diff-del-bg);
+  border-color: var(--err);
+}
+
+.restore-clean-confirm .restore-clean-commit:hover:not(:disabled) {
+  border-color: var(--err);
+  background: color-mix(in srgb, var(--err) 18%, var(--bg-panel));
+}
+
 /* High-context warning accent */
 .context-token-pill.is-high {
   border-color: color-mix(in srgb, #e59a3c 55%, var(--border));

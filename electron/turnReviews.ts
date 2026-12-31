@@ -2,10 +2,12 @@ import path from 'node:path';
 import { realpathSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import type { SendMessageParams, TurnReviewDetail, TurnReviewSummary, TurnRestoreReport } from '../src/types';
+import { backupRoot, TurnBackups, type BackupOptions, type ReserveBackup } from './turnBackups';
+import { writePrivate } from './turnGuard';
 import { TurnArchive, type SavedChange, type SnapshotProtection, type TurnRecord } from './turnArchive';
 import { createTurnDiff } from './turnDiff';
 import { TurnEvidence } from './turnEvidence';
-import { backupRoot, inspectFile, restoreFile, savedBytes, findBackups } from './turnRestore';
+import { inspectFile, restoreFile, savedBytes, findBackups } from './turnRestore';
 import { scanMayProveAbsence, scanWorkspace, type WorkspaceScan } from './turnScan';
 
 const MAX_CHANGED_BYTES = 24 * 1024 * 1024;
@@ -90,11 +92,31 @@ export class TurnReviews {
   private restoring = new Set<string>();
   private pending = new Set<Promise<unknown>>();
   readonly archive: TurnArchive;
+  private backups: TurnBackups;
   private excluded: string[];
 
-  constructor(userData: string, protection?: SnapshotProtection) {
+  constructor(userData: string, protection?: SnapshotProtection, options?: BackupOptions) {
     this.excluded = [userData];
     this.archive = new TurnArchive(path.join(userData, 'claude-code-desktop', 'turns'), protection);
+    this.backups = new TurnBackups(userData, protection, options);
+  }
+
+  storage() {
+    return this.backups.serial(() => this.backups.storage());
+  }
+
+  cleanupBackups(expiredOnly = false, token?: string) {
+    return this.track(this.backups.serial(() => this.backups.cleanup(expiredOnly, token)));
+  }
+
+  async savePrivateCopy(id: string, fileId: string, choose: (name: string) => Promise<string | undefined>) {
+    const record = await this.archive.get(id);
+    const item = record.files.find(f => f.id === fileId);
+    if (!record.privateMode || !item || item.after === null) throw new Error('没有可另存的私密版本。');
+    const target = await choose(path.basename(item.path));
+    if (!target) return false;
+    await this.track(writePrivate(target, savedBytes(item.after), null, undefined, () => this.archive.stillLive(record)));
+    return true;
   }
 
   // Take the workspace lock synchronously, before the first await.
@@ -175,7 +197,7 @@ export class TurnReviews {
     const warnings = [...new Set([...before.warnings, ...after.warnings])];
     const record: TurnRecord = {
       id: randomUUID(), sessionId: capture.sessionId, root: before.root, rootIdentity: before.rootIdentity,
-      shared: capture.shared, files: [], warnings,
+      shared: capture.shared, privateMode: capture.privateMode, files: [], warnings,
     };
     if (capture.shared) warnings.push(shared);
     compare(before, after, record, capture.evidence);
@@ -184,7 +206,7 @@ export class TurnReviews {
     const summary: TurnReviewSummary = { id: record.id, added: 0, modified: 0, deleted: 0 };
     for (const file of record.files) summary[file.kind]++;
     const scanWarning = warnings.join(' ');
-    await this.archive.save(record, capture.privateMode);
+    await this.archive.save(record);
     const warning = capture.privateMode ? scanWarning : warnings.join(' ');
     if (warning) summary.warning = warning;
     return summary;
@@ -207,7 +229,8 @@ export class TurnReviews {
     }
     return {
       root: record.root, warnings: record.warnings, files,
-      backupTarget: backupRoot(record, this.excluded[0]),
+      privateMode: !!record.privateMode,
+      backupTarget: record.privateMode ? '' : backupRoot(record, this.excluded[0]),
       backupDirs: await findBackups(record, this.excluded[0]),
     };
   }
@@ -236,16 +259,22 @@ export class TurnReviews {
     if (reason) throw new Error(reason);
     this.restoring.add(record.root);
     const report: TurnRestoreReport = { restored: [], failures: [] };
-    try {
+    const execute = async (reserve?: ReserveBackup) => {
       for (const item of items) {
         try {
-          await restoreFile(record, item, this.excluded);
+          const warning = await restoreFile(record, item, this.excluded, reserve, () => this.archive.stillLive(record));
+          if (warning) (report.warnings ??= []).push(item.path + ' · ' + warning);
           if (item.recreated) await this.archive.noteRecreated(record);
           report.restored.push(item.path);
         } catch (error) {
           report.failures.push({ path: item.path, reason: error instanceof Error ? error.message : '恢复失败' });
         }
       }
+    };
+    try {
+      if (!record.privateMode && items.some(item => item.after !== null)) {
+        await this.backups.serial(async () => execute(await this.backups.budget(record)));
+      } else await execute();
     } finally {
       this.restoring.delete(record.root);
     }

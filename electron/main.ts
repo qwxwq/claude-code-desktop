@@ -630,6 +630,25 @@ function registerIpcHandlers(): void {
   };
 
   handleIpc('review:detail', (_ev, id: string) => turnReviews!.detail(id));
+  handleIpc('review:storage', () => turnReviews!.storage());
+  handleIpc('review:cleanup', (_ev, token: string) => {
+    if (quitPending || isQuitting) throw new Error('正在退出，未执行清理。');
+    if (typeof token !== 'string' || !token) throw new Error('请刷新并确认备份列表。');
+    return turnReviews!.cleanupBackups(false, token);
+  });
+  handleIpc('review:savePrivateCopy', (ev, id: string, fileId: string) => {
+    if (quitPending || isQuitting) return false;
+    return turnReviews!.savePrivateCopy(id, fileId, async name => {
+      if (!mainWindow) return;
+      const result = await dialog.showSaveDialog(mainWindow, {
+        title: '主动另存私密会话的本轮结束版（仅新文件）',
+        defaultPath: '副本-' + name,
+        properties: ['dontAddToRecent'],
+      });
+      if (result.canceled || quitPending || isQuitting || !isTrustedIpcSender(ev)) return;
+      return result.filePath;
+    });
+  });
   handleIpc('review:diff', (_ev, id: string, fileId: string) => turnReviews!.diff(id, fileId));
   handleIpc('review:restore', (_ev, id: string, fileIds: string[], manualPath?: string) => {
     if (quitPending || isQuitting) throw new Error('正在退出，未执行恢复。');
@@ -717,6 +736,11 @@ function registerIpcHandlers(): void {
                   },
                 ],
               },
+              ...(reviewSmoke?.privateSummary ? [{
+                id: 'demo-private', role: 'assistant' as const, status: 'done' as const,
+                createdAt: Date.now(), turnReview: reviewSmoke.privateSummary,
+                blocks: [{ type: 'text' as const, key: 'private', text: '私密恢复测试' }],
+              }] : []),
             ],
           },
         ]
@@ -1406,7 +1430,13 @@ app.whenReady().then(async () => {
   }
   if (!isAutomatedRun) {
     setSessionsCommittedHandler(snapshot => turnReviews?.archive.sync(snapshot));
-    void turnReviews.archive.prune();
+    const maintainReviews = () => {
+      if (quitPending || isQuitting || !turnReviews) return;
+      void turnReviews.archive.prune();
+      void turnReviews.cleanupBackups(true).catch(() => { /* retry next maintenance pass */ });
+    };
+    maintainReviews();
+    setInterval(maintainReviews, 24 * 60 * 60 * 1000).unref();
   }
   currentSettings = loadSettings();
   if (!isAutomatedRun) {
