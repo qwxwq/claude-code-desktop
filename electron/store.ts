@@ -601,6 +601,16 @@ let latestDesiredSnapshot: Session[] | null = null;
 let lastCommittedSnapshot: Session[] | null = null;
 let desiredVersion = 0;
 let committedVersion = 0;
+let sessionsCommitted: ((snapshot: Session[]) => void) | undefined;
+export function setSessionsCommittedHandler(handler: (snapshot: Session[]) => void) {
+  sessionsCommitted = handler;
+}
+
+function notifySessionCommit(snapshot: Session[], version: number) {
+  // Never purge associated recovery data for an intermediate or failed save.
+  if (version !== desiredVersion) return;
+  try { sessionsCommitted?.(snapshot); } catch { /* cache cleanup must not invalidate a saved session */ }
+}
 let writeInFlight = false;
 const flushWaiters = new Set<(failure: string | null) => void>();
 let writeSeq = 0;
@@ -776,6 +786,7 @@ async function drainSessionsWriteQueue(): Promise<void> {
         if (snapshotVersion >= committedVersion) {
           committedVersion = snapshotVersion;
           lastCommittedSnapshot = snapshot;
+          notifySessionCommit(snapshot, snapshotVersion);
         }
       } else if (outcome === 'clobbered') {
         // Loop immediately re-commits newest snapshot (and deletes resurrected IDs) before callback resolves
@@ -797,6 +808,7 @@ async function drainSessionsWriteQueue(): Promise<void> {
           if (snapshotVersion >= committedVersion) {
             committedVersion = snapshotVersion;
             lastCommittedSnapshot = snapshot;
+            notifySessionCommit(snapshot, snapshotVersion);
           }
         } else if (outcome === 'clobbered') {
           continue;
@@ -920,6 +932,7 @@ export function flushPendingSessionsSync(): string | null {
       pendingSessionsSnapshot = null;
     }
     if (deleteFailure) pendingSessionsSnapshot = latestDesiredSnapshot;
+    else notifySessionCommit(snapshot, targetVersion);
     return deleteFailure;
   } catch (err) {
     // Preserve latest snapshot on failure (e.g. ENOSPC) so subsequent retry or flush can recover!

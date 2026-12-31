@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import type { BigIntStats } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -6,11 +7,30 @@ export interface WorkspaceScan {
   root: string;
   rootIdentity: string;
   files: Map<string, Buffer>;
+  stamps: Map<string, FileStamp>;
+  folders: Map<string, string>;
   // A skipped directory excludes the entire subtree. Never infer a change from a missing entry alone.
   skipped: Set<string>;
   // True if traversal finished; individual unreadable or excluded paths are still recorded in skipped.
   complete: boolean;
   warnings: string[];
+}
+
+export interface FileStamp {
+  identity: string;
+  mtime: string;
+  ctime: string;
+}
+
+// Use fstat for both snapshots and restore. Electron on Windows sometimes reports
+// dev=0 for lstat, and NTFS can reuse the birth timestamp of a deleted name.
+export function fileStamp(stat: BigIntStats): FileStamp {
+  if (!stat.ino) throw new Error('无法核实文件身份。');
+  return {
+    identity: [stat.dev, stat.ino, stat.birthtimeNs].join(':'),
+    mtime: String(stat.mtimeNs),
+    ctime: String(stat.ctimeNs),
+  };
 }
 
 interface ScanOptions {
@@ -39,7 +59,7 @@ function allowedPart(part: string, ancestor = false): boolean {
   // A deliberately selected project can live under e.g. ~/.gemini/antigravity/scratch.
   // Never descend into assistant config or our own recovery staging folders while scanning.
   if ((!ancestor && /^(?:\.codex|\.gemini)$/i.test(part)) || /^\.claude-restore-/i.test(part)) return false;
-  return !!part && !/[\\/:*?"<>|\x00-\x1f]|[. ]$/.test(part) &&
+  return !!part && !/[\\/:*?"<>|\x00-\x1f\u202a-\u202e\u2066-\u2069]|[. ]$/.test(part) &&
     !deviceName.test(part) && !ignored.has(part.toLowerCase()) && !privateName.test(part);
 }
 
@@ -99,9 +119,9 @@ async function checkRoot(cwd: string, excluded: string[]): Promise<string> {
   return root;
 }
 
-async function readRootIdentity(root: string): Promise<string> {
+export async function readRootIdentity(root: string): Promise<string> {
   const stat = await fs.lstat(root, { bigint: true });
-  if (!stat.isDirectory() || stat.isSymbolicLink() || (!stat.ino && !stat.birthtimeNs)) {
+  if (!stat.isDirectory() || stat.isSymbolicLink() || !stat.ino) {
     throw new Error('工作目录已变更或无法确定目录身份。');
   }
   // The NTFS file index is independent of the name. A directory's mtime changes on normal edits.
@@ -169,6 +189,8 @@ export async function scanWorkspace(cwd: string, options: ScanOptions = {}): Pro
   let root = cwd;
   let rootIdentity = '';
   const files = new Map<string, Buffer>();
+  const stamps = new Map<string, FileStamp>();
+  const folders = new Map<string, string>();
   const skipped = new Set<string>();
   const directories = new Set<string>();
   const warnings: string[] = [];
@@ -202,9 +224,10 @@ export async function scanWorkspace(cwd: string, options: ScanOptions = {}): Pro
         const actual = await handle.stat({ bigint: true });
         // On Windows Electron's lstat can report dev=0 while fstat reports the volume serial.
         const sameVolume = actual.dev === stat.dev || (process.platform === 'win32' && stat.dev === 0n);
-        return actual.isFile() && actual.nlink === 1n && sameVolume && actual.ino === stat.ino &&
+        const same = actual.isFile() && actual.nlink === 1n && sameVolume && actual.ino === stat.ino &&
           actual.birthtimeNs === stat.birthtimeNs &&
           actual.size === stat.size && actual.mtimeNs === stat.mtimeNs && actual.ctimeNs === stat.ctimeNs;
+        return same ? actual : undefined;
       };
       if (!(await stable())) throw new Error('文件在打开过程中发生变化');
       // A growing file must not bypass the size budget after the initial stat.
@@ -216,7 +239,9 @@ export async function scanWorkspace(cwd: string, options: ScanOptions = {}): Pro
         offset += bytesRead;
       }
       if (stopped) return;
-      if (!(await stable())) throw new Error('文件在读取过程中发生变化');
+      const end = await stable();
+      if (!end) throw new Error('文件在读取过程中发生变化');
+      stamps.set(relative, fileStamp(end));
       files.set(relative, bytes);
     } finally {
       await handle.close();
@@ -235,6 +260,7 @@ export async function scanWorkspace(cwd: string, options: ScanOptions = {}): Pro
       const full = path.join(root, parent);
       try {
         await checkPathPart(full, true);
+        if (parent) folders.set(parent, await readRootIdentity(full));
         if (stopped) return;
         const directory = await fs.opendir(full);
         for await (const entry of directory) {
@@ -325,7 +351,8 @@ export async function scanWorkspace(cwd: string, options: ScanOptions = {}): Pro
   if (unreadable) warnings.push(unreadable + ' 项无法读取或扫描期间发生变化。');
   if (linked) warnings.push('跳过 ' + linked + ' 个链接或非常规文件。');
   // In-flight OS reads can resolve after the deadline. Only publish an isolated snapshot.
-  const result = { root, rootIdentity, files: new Map(files), skipped: new Set(skipped), complete, warnings: [...warnings] };
+  const result = { root, rootIdentity, files: new Map(files), stamps: new Map(stamps),
+    folders: new Map(folders), skipped: new Set(skipped), complete, warnings: [...warnings] };
   scanDirectories.set(result, directories);
   return result;
 }

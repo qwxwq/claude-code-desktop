@@ -1,11 +1,11 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertTriangle, ChevronRight, FileDiff, Loader2, RefreshCw, Undo2, X } from 'lucide-react';
+import { AlertTriangle, ChevronRight, FileDiff, FolderOpen, Loader2, RefreshCw, Undo2, X } from 'lucide-react';
 import type { TurnDiff, TurnFileChange, TurnRestoreReport, TurnReviewDetail, TurnReviewSummary } from '../types';
 import '../styles/turnChanges.css';
 
 const kinds = { added: '新增', modified: '修改', deleted: '删除' };
-const actions = { added: '移除新增文件', modified: '还原修改', deleted: '重建删除的文件' };
+const actions = { added: '移除新增文件', modified: '替换当前文件', deleted: '重建已删文件' };
 const states = { ready: '可恢复', conflict: '有冲突', blocked: '无法恢复', restored: '已恢复' };
 const hints = {
   ready: '',
@@ -86,6 +86,93 @@ function DiffPreview({ reviewId, fileId }: { reviewId: string; fileId: string })
   );
 }
 
+function canSelect(file: TurnFileChange) {
+  return file.state === 'ready' && file.verified === true;
+}
+
+function RestoreConfirm({ files, root, backupTarget, busy, close, commit }: {
+  files: TurnFileChange[];
+  root: string;
+  backupTarget: string;
+  busy: boolean;
+  close: () => void;
+  commit: (manualPath?: string) => void;
+}) {
+  // Local to this dialog: cancelling and opening it again always requires new input.
+  const [value, setValue] = useState('');
+  const manual = files.length === 1 && files[0].verified !== true;
+  const remove = files.filter(f => f.kind === 'added').length;
+  const replace = files.filter(f => f.kind === 'modified').length;
+  const recreate = files.length - remove - replace;
+  const allowed = manual ? value !== '' && value === files[0].path : files.every(canSelect);
+  return (
+    <Dialog className="turn-review-confirm" label="确认恢复" close={close}>
+      <h2><AlertTriangle size={18} className="tr-warn" />确认恢复 {files.length} 个文件？</h2>
+      <div>本轮工作目录<bdi className="tr-root" dir="ltr">{root}</bdi></div>
+      <div className="tr-counts">
+        <span className={remove ? 'tr-deleted' : ''}>移除 {remove}</span>
+        <span>替换 {replace}</span>
+        <span>重建 {recreate}</span>
+      </div>
+      <ul>
+        {files.map(file => (
+          <li key={file.id}>
+            <span className={file.kind === 'added' ? 'tr-deleted' : ''}>{actions[file.kind]}</span>
+            <bdi dir="ltr">{file.path}</bdi>
+          </li>
+        ))}
+      </ul>
+      {manual && (
+        <div className="tr-manual">
+          <strong className="tr-warn">来源未核实。恢复可能撤销你或其他程序的改动。</strong>
+          <label>
+            请输入上方完整相对路径，大小写和斜杠需完全一致
+            <input className="tr-manual-path" type="text" dir="ltr" autoComplete="off" spellCheck={false}
+              autoCapitalize="off" value={value} onChange={e => setValue(e.currentTarget.value)} />
+          </label>
+        </div>
+      )}
+      <p>文件将恢复到本轮开始时的状态。写入前会重新检查，跳过有冲突的文件。</p>
+      {(remove > 0 || replace > 0) && (
+        <p className="tr-backup-warning">移除或替换的原件将以明文保存在下方目录。私密会话也会保留，需自行清理。
+          <bdi dir="ltr" className="tr-root">{backupTarget}</bdi>
+        </p>
+      )}
+      <footer>
+        <button className="btn-secondary" onClick={close}>取消</button>
+        <button className="btn-primary turn-review-commit" disabled={busy || !allowed}
+          onClick={() => { if (allowed && !busy) commit(manual ? value : undefined); }}>确认恢复</button>
+      </footer>
+    </Dialog>
+  );
+}
+
+function BackupFolders({ dirs }: { dirs: string[] }) {
+  const [error, setError] = useState('');
+  async function open(dir: string) {
+    setError('');
+    try {
+      await window.desktopAPI.openFolderInExplorer(dir);
+    } catch (err) {
+      setError('无法打开备份目录。' + errorText(err));
+    }
+  }
+  return (
+    <div className="tr-backups">
+      <strong>本机恢复备份</strong> · 原件以明文独立保留，需自行清理。
+      {error && <p role="alert" className="tr-warn">{error}</p>}
+      {dirs.map(dir => (
+        <div className="tr-backup-dir" key={dir}>
+          <bdi dir="ltr">{dir}</bdi>
+          <button type="button" onClick={() => void open(dir)} title={dir}>
+            <FolderOpen size={14} />打开目录
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function ReviewDialog({ review, close }: { review: TurnReviewSummary; close: () => void }) {
   const [detail, setDetail] = useState<TurnReviewDetail>();
   const [revision, setRevision] = useState(0);
@@ -119,7 +206,9 @@ function ReviewDialog({ review, close }: { review: TurnReviewSummary; close: () 
   const files = detail?.files ?? [];
   const current = files.find(f => f.id === activeId);
   const ready = files.filter(f => f.state === 'ready');
-  const batch = checked.size ? ready.filter(f => checked.has(f.id)) : ready;
+  const verified = files.filter(canSelect);
+  const batch = verified.filter(f => checked.has(f.id));
+  const dirs = [...new Set([...(report?.backupDirs ?? []), ...(detail?.backupDirs ?? [])])];
   const busy = restoring || loading;
 
   function refresh() {
@@ -141,15 +230,19 @@ function ReviewDialog({ review, close }: { review: TurnReviewSummary; close: () 
     e.currentTarget.parentElement?.children[next]?.querySelector('button')?.focus();
   }
 
-  async function restore() {
-    if (busy || !confirm.length) return;
+  async function restore(manualPath?: string) {
+    if (busy || !confirm.length || confirm.some(f => f.state !== 'ready')) return;
+    const manual = confirm.length === 1 && confirm[0].verified !== true;
+    if (manual ? !manualPath || manualPath !== confirm[0].path : !confirm.every(canSelect)) return;
     const ids = confirm.map(f => f.id);
     setRestoring(true);
     setConfirm([]);
     setReport(undefined);
     setError('');
     try {
-      const result = await window.desktopAPI.restoreTurnFiles(review.id, ids);
+      const result = manual
+        ? await window.desktopAPI.restoreTurnFiles(review.id, ids, manualPath)
+        : await window.desktopAPI.restoreTurnFiles(review.id, ids);
       setReport(result);
       refresh();
     } catch (err) {
@@ -179,7 +272,7 @@ function ReviewDialog({ review, close }: { review: TurnReviewSummary; close: () 
       </header>
       {detail && (
         <div className="tr-scope">
-          <span>仅比较工作目录内的文件内容，包含同期其他程序的改动。跳过依赖、构建目录、密钥和链接等。</span>
+          <span>仅比较工作目录内的文件。已核实表示内容与工具回执吻合，仍请核对是否包含你或其他程序的改动。</span>
           {detail.warnings.map((warning, i) => <p key={i} className="tr-warn">{warning}</p>)}
         </div>
       )}
@@ -191,6 +284,7 @@ function ReviewDialog({ review, close }: { review: TurnReviewSummary; close: () 
           {report.failures.map(item => <p key={item.path}><bdi>{item.path}</bdi> · {item.reason}</p>)}
         </div>
       )}
+      {dirs.length > 0 && <BackupFolders dirs={dirs} />}
       {error ? (
         <p className="tr-center" role="alert">{error}</p>
       ) : !detail || !current ? (
@@ -200,9 +294,14 @@ function ReviewDialog({ review, close }: { review: TurnReviewSummary; close: () 
           <aside className="tr-sidebar" aria-label="变更文件">
             <div className="tr-list-title">
               <span>文件 {files.length}</span>
-              {checked.size ? (
-                <button onClick={() => setChecked(new Set())} disabled={busy}>清空勾选</button>
-              ) : <span>{ready.length} 个可恢复</span>}
+              <span>{ready.length} 个可恢复</span>
+            </div>
+            <div className="tr-list-actions">
+              <button className="tr-select-verified" disabled={busy || batch.length === verified.length}
+                onClick={() => setChecked(new Set(verified.map(f => f.id)))}>
+                全选已核实 ({verified.length})
+              </button>
+              <button onClick={() => setChecked(new Set())} disabled={busy || !checked.size}>清空勾选</button>
             </div>
             <ul aria-label="使用上下方向键逐个审阅文件">
               {files.map((file, index) => (
@@ -213,8 +312,9 @@ function ReviewDialog({ review, close }: { review: TurnReviewSummary; close: () 
                     tabIndex={activeId === file.id ? 0 : -1}
                     checked={checked.has(file.id)}
                     aria-label={'选择 ' + file.path}
-                    disabled={busy || file.state !== 'ready'}
+                    disabled={busy || !canSelect(file)}
                     onChange={e => {
+                      if (busy || !canSelect(file)) return;
                       const next = new Set(checked);
                       if (e.target.checked) next.add(file.id);
                       else next.delete(file.id);
@@ -228,6 +328,9 @@ function ReviewDialog({ review, close }: { review: TurnReviewSummary; close: () 
                     <bdi dir="ltr">{file.path}</bdi>
                     <span className="tr-file-status">
                       <span className={'tr-' + file.kind}>{kinds[file.kind]}</span>
+                      {file.state === 'ready' && (
+                        file.verified === true ? <span>已核实</span> : <span className="tr-warn">来源未核实</span>
+                      )}
                       {file.state !== 'ready' && (
                         <span className={file.state === 'restored' ? '' : 'tr-warn'}>{states[file.state]}</span>
                       )}
@@ -248,6 +351,11 @@ function ReviewDialog({ review, close }: { review: TurnReviewSummary; close: () 
                 <Undo2 size={14} />恢复此文件
               </button>
             </div>
+            {current.state === 'ready' && current.verified !== true && (
+              <p className="tr-state tr-warn">
+                来源未核实。这可能是你或其他程序的改动。请核对差异，仅可逐个恢复。
+              </p>
+            )}
             {(current.reason || current.state !== 'ready') && (
               <p className={'tr-state ' + (current.state === 'restored' ? 'tr-added' : 'tr-warn')}>
                 {current.reason || hints[current.state]}
@@ -262,33 +370,18 @@ function ReviewDialog({ review, close }: { review: TurnReviewSummary; close: () 
           <span>
             {busy ? (restoring ? '正在逐项恢复…' : '正在刷新…') :
               checked.size ? '已勾选 ' + checked.size + ' 个文件' :
-              '只恢复可用项，跳过有冲突或已恢复的文件。'}
+              '批量恢复仅处理你勾选的已核实文件。'}
           </span>
           <button className="btn-primary turn-review-batch" disabled={busy || !batch.length}
             onClick={() => setConfirm(batch)}>
             {restoring ? <Loader2 className="spin" size={15} /> : <Undo2 size={15} />}
-            {checked.size ? '恢复所选' : ready.length === files.length ? '全部恢复' : '恢复可用项'} ({batch.length})
+            恢复所选 ({batch.length})
           </button>
         </footer>
       )}
-      {confirm.length > 0 && (
-        <Dialog className="turn-review-confirm" label="确认恢复" close={() => setConfirm([])}>
-          <h2><AlertTriangle size={18} className="tr-warn" />确认恢复 {confirm.length} 个文件？</h2>
-          <p>以下文件将恢复到本轮开始时的状态。请核对其中是否有你或其他程序的修改。</p>
-          <ul>
-            {confirm.map(file => (
-              <li key={file.id}>
-                <span className={file.kind === 'added' ? 'tr-deleted' : ''}>{actions[file.kind]}</span>
-                <bdi dir="ltr">{file.path}</bdi>
-              </li>
-            ))}
-          </ul>
-          <p>写入前会重新检查文件，跳过本轮结束后又有变化的项目。</p>
-          <footer>
-            <button className="btn-secondary" onClick={() => setConfirm([])}>取消</button>
-            <button className="btn-primary turn-review-commit" disabled={busy} onClick={restore}>确认恢复</button>
-          </footer>
-        </Dialog>
+      {detail && confirm.length > 0 && (
+        <RestoreConfirm files={confirm} root={detail.root} backupTarget={detail.backupTarget}
+          busy={busy} close={() => setConfirm([])} commit={restore} />
       )}
     </Dialog>
   );

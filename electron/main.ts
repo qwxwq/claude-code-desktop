@@ -46,6 +46,7 @@ import {
   saveSettings,
   saveWindowState,
   setSaveErrorHandler,
+  setSessionsCommittedHandler,
 } from './store';
 import {
   exportDocxFile,
@@ -630,9 +631,9 @@ function registerIpcHandlers(): void {
 
   handleIpc('review:detail', (_ev, id: string) => turnReviews!.detail(id));
   handleIpc('review:diff', (_ev, id: string, fileId: string) => turnReviews!.diff(id, fileId));
-  handleIpc('review:restore', (_ev, id: string, fileIds: string[]) => {
+  handleIpc('review:restore', (_ev, id: string, fileIds: string[], manualPath?: string) => {
     if (quitPending || isQuitting) throw new Error('正在退出，未执行恢复。');
-    return turnReviews!.restore(id, fileIds);
+    return turnReviews!.restore(id, fileIds, manualPath);
   });
 
   handleIpc('app:getInfo', async () => {
@@ -744,7 +745,6 @@ function registerIpcHandlers(): void {
   handleIpc('sessions:save', (_ev, sessions: Session[]) => {
     if (isAutomatedRun || quitPending || isQuitting) return;
     saveSessions(sessions);
-    turnReviews?.archive.sync(sessions);
   });
 
   handleIpc('dialog:pickFolder', async (_ev, defaultPath?: string) => {
@@ -1191,6 +1191,7 @@ function registerIpcHandlers(): void {
       mergedParams,
       binary.path,
       (event: ClaudeStreamEvent) => {
+        capture?.evidence.observe(event);
         // Hold the tagged exit until the after-snapshot is complete. The renderer
         // dispatches queued tasks from this event, so they cannot enter this diff.
         if (event.kind === 'exit' && capture && turnReviews) {
@@ -1403,7 +1404,10 @@ app.whenReady().then(async () => {
     reviewSmoke = await prepareReviewSmoke(safeStorage);
     turnReviews = reviewSmoke.reviews;
   }
-  if (!isAutomatedRun) void turnReviews.archive.prune();
+  if (!isAutomatedRun) {
+    setSessionsCommittedHandler(snapshot => turnReviews?.archive.sync(snapshot));
+    void turnReviews.archive.prune();
+  }
   currentSettings = loadSettings();
   if (!isAutomatedRun) {
     autoPruneOldTempCaptures(3);
@@ -1474,7 +1478,6 @@ async function finishAndQuit(): Promise<void> {
           const final = await requestFinalSnapshot(win);
           if (final) {
             saveSessions(final);
-            turnReviews?.archive.sync(final);
           }
         } catch (err) {
           snapFailure = err instanceof Error ? err.message : String(err);

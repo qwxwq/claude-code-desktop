@@ -1,9 +1,11 @@
 import path from 'node:path';
+import { realpathSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import type { SendMessageParams, TurnReviewDetail, TurnReviewSummary, TurnRestoreReport } from '../src/types';
 import { TurnArchive, type SavedChange, type SnapshotProtection, type TurnRecord } from './turnArchive';
 import { createTurnDiff } from './turnDiff';
-import { inspectFile, restoreFile, savedBytes } from './turnRestore';
+import { TurnEvidence } from './turnEvidence';
+import { backupRoot, inspectFile, restoreFile, savedBytes, findBackups } from './turnRestore';
 import { scanMayProveAbsence, scanWorkspace, type WorkspaceScan } from './turnScan';
 
 const MAX_CHANGED_BYTES = 24 * 1024 * 1024;
@@ -18,8 +20,15 @@ function overlaps(a: string, b: string) {
 }
 const intersects = (a: string, b: string) => overlaps(a, b) || overlaps(b, a);
 
+function physical(root: string) {
+  if (!root || !path.isAbsolute(root)) return root;
+  try { return realpathSync.native(root); } catch { return root; }
+}
+
 export interface TurnCapture {
   root: string;
+  physicalRoot: string;
+  evidence: TurnEvidence;
   sessionId: string;
   privateMode: boolean;
   shared: boolean;
@@ -29,7 +38,7 @@ export interface TurnCapture {
   abort: AbortController;
 }
 
-function compare(before: WorkspaceScan, after: WorkspaceScan, record: TurnRecord) {
+function compare(before: WorkspaceScan, after: WorkspaceScan, record: TurnRecord, evidence: TurnEvidence) {
   const older = new Map([...before.files.keys()].map(name => [key(name), name]));
   const newer = new Map([...after.files.keys()].map(name => [key(name), name]));
   const names = new Set([...older.keys(), ...newer.keys()]);
@@ -51,8 +60,19 @@ function compare(before: WorkspaceScan, after: WorkspaceScan, record: TurnRecord
       continue;
     }
     bytes += size;
+    const parts = relative.split('/');
+    const parents = parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join('/'));
+    const caseChanged = !!(prev && next && prev !== next);
+    const replaced = parents.some(p => before.folders.has(p) && after.folders.has(p) &&
+      before.folders.get(p) !== after.folders.get(p));
+    // A case-sensitive Windows directory can contain two names that collide
+    // under a case-insensitive key. Never treat either as automatically safe.
+    const ambiguous = older.size !== before.files.size || newer.size !== after.files.size;
     record.files.push({
       id: randomUUID(), path: relative,
+      verified: evidence.verified(relative, a, b),
+      stamp: after.stamps.get(relative),
+      parents: caseChanged || replaced || ambiguous ? undefined : parents.map(p => after.folders.get(p) ?? null),
       kind: !a ? 'added' : !b ? 'deleted' : 'modified',
       beforeBytes: a?.length ?? null, afterBytes: b?.length ?? null,
       before: a?.toString('base64') ?? null, after: b?.toString('base64') ?? null,
@@ -80,13 +100,15 @@ export class TurnReviews {
   // Take the workspace lock synchronously, before the first await.
   begin(params: Pick<SendMessageParams, 'cwd' | 'sessionId' | 'ephemeral'>): TurnCapture {
     const root = path.isAbsolute(params.cwd || '') ? path.resolve(params.cwd) : '';
-    if ([...this.restoring].some(active => intersects(active, root))) throw new Error(busy);
+    const physicalRoot = physical(root);
+    if ([...this.restoring].some(active => intersects(active, root) || intersects(active, physicalRoot))) throw new Error(busy);
     const capture: TurnCapture = {
-      root, sessionId: params.sessionId, privateMode: !!params.ephemeral, shared: false,
+      root, physicalRoot, evidence: new TurnEvidence(root),
+      sessionId: params.sessionId, privateMode: !!params.ephemeral, shared: false,
       cancelled: false, abort: new AbortController(),
     };
     for (const other of this.active) {
-      if (root && other.root && intersects(other.root, root)) {
+      if (root && other.root && (intersects(other.root, root) || intersects(other.physicalRoot, physicalRoot))) {
         capture.shared = other.shared = true;
         if (other.privateMode || capture.privateMode) capture.privateOverlap = other.privateOverlap = true;
       }
@@ -156,7 +178,7 @@ export class TurnReviews {
       shared: capture.shared, files: [], warnings,
     };
     if (capture.shared) warnings.push(shared);
-    compare(before, after, record);
+    compare(before, after, record, capture.evidence);
     capture.before = undefined;
     if (!record.files.length) return warnings.length ? unavailable(warnings.join(' ')) : undefined;
     const summary: TurnReviewSummary = { id: record.id, added: 0, modified: 0, deleted: 0 };
@@ -171,7 +193,7 @@ export class TurnReviews {
   private locked(record: TurnRecord) {
     if (record.shared) return shared;
     if ([...this.restoring].some(root => intersects(root, record.root)) ||
-        [...this.active].some(c => intersects(c.root, record.root))) return busy;
+        [...this.active].some(c => intersects(c.root, record.root) || intersects(c.physicalRoot, record.root))) return busy;
     return undefined;
   }
 
@@ -183,7 +205,11 @@ export class TurnReviews {
       const batch = record.files.slice(i, i + 8);
       files.push(...await Promise.all(batch.map(f => inspectFile(record, f, this.excluded, locked))));
     }
-    return { root: record.root, warnings: record.warnings, files };
+    return {
+      root: record.root, warnings: record.warnings, files,
+      backupTarget: backupRoot(record, this.excluded[0]),
+      backupDirs: await findBackups(record, this.excluded[0]),
+    };
   }
 
   async diff(id: string, fileId: string) {
@@ -193,16 +219,19 @@ export class TurnReviews {
     return createTurnDiff(savedBytes(item.before), savedBytes(item.after));
   }
 
-  restore(id: string, ids: string[]) {
-    return this.track(this.restoreSelected(id, ids));
+  restore(id: string, ids: string[], manualPath?: string) {
+    return this.track(this.restoreSelected(id, ids, manualPath));
   }
 
-  private async restoreSelected(id: string, ids: string[]): Promise<TurnRestoreReport> {
+  private async restoreSelected(id: string, ids: string[], manualPath?: string): Promise<TurnRestoreReport> {
     if (!Array.isArray(ids) || !ids.length || ids.length > MAX_CHANGES) throw new Error('请选择本轮要恢复的文件。');
-    const record = await this.archive.get(id);
+    const record = await this.archive.get(id, true);
     const selected = new Set(ids);
     const items: SavedChange[] = record.files.filter(f => selected.has(f.id));
-    if (items.length !== selected.size) throw new Error('选择包含不属于本轮的文件，操作已取消。');
+    if (items.length !== selected.size || selected.size !== ids.length) throw new Error('选择重复或包含不属于本轮的文件，操作已取消。');
+    if (items.some(f => f.verified !== true) && (items.length !== 1 || manualPath !== items[0].path)) {
+      throw new Error('来源未核实。请逐个审阅并输入完整相对路径。');
+    }
     const reason = this.locked(record);
     if (reason) throw new Error(reason);
     this.restoring.add(record.root);
@@ -211,6 +240,7 @@ export class TurnReviews {
       for (const item of items) {
         try {
           await restoreFile(record, item, this.excluded);
+          if (item.recreated) await this.archive.noteRecreated(record);
           report.restored.push(item.path);
         } catch (error) {
           report.failures.push({ path: item.path, reason: error instanceof Error ? error.message : '恢复失败' });
@@ -219,6 +249,7 @@ export class TurnReviews {
     } finally {
       this.restoring.delete(record.root);
     }
+    report.backupDirs = await findBackups(record, this.excluded[0]);
     return report;
   }
 }

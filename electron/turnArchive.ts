@@ -2,10 +2,14 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { Session, TurnFileChange } from '../src/types';
+import type { FileStamp } from './turnScan';
 
 export type SavedChange = Omit<TurnFileChange, 'state' | 'reason'> & {
   before: string | null;
   after: string | null;
+  stamp?: FileStamp;
+  parents?: (string | null)[];
+  recreated?: boolean;
 };
 
 export interface TurnRecord {
@@ -75,14 +79,14 @@ export class TurnArchive {
     }
   }
 
-  async get(id: string): Promise<TurnRecord> {
+  async get(id: string, fresh = false): Promise<TurnRecord> {
     const file = this.file(id);
     const memory = this.memory.get(id);
     if (memory) return memory;
     try {
       const stat = await fs.lstat(file);
       if (!stat.isFile() || stat.size > 40 * 1024 * 1024 || Date.now() - stat.mtimeMs > RETENTION) throw expired();
-      if (this.last?.id === id) return this.last;
+      if (!fresh && this.last?.id === id) return this.last;
       const bytes = await fs.readFile(file);
       if (!this.protection?.isEncryptionAvailable()) throw expired();
       const value = JSON.parse(this.protection.decryptString(bytes)) as TurnRecord;
@@ -91,6 +95,31 @@ export class TurnArchive {
       return value;
     } catch {
       throw expired();
+    }
+  }
+
+  // A deleted path has no inode to invalidate a second restore. Record that
+  // it was recreated, along with the identity of parents we had to recreate.
+  // Keep private records memory-only and do not extend the archive lifetime.
+  async noteRecreated(record: TurnRecord) {
+    if (this.memory.has(record.id) || !this.protection?.isEncryptionAvailable()) return;
+    const file = this.file(record.id);
+    const pending = path.join(this.dir, randomUUID() + '.pending');
+    try {
+      const stat = await fs.lstat(file);
+      if (!stat.isFile()) return;
+      const bytes = this.protection.encryptString(JSON.stringify(record));
+      await fs.writeFile(pending, bytes, { flag: 'wx', mode: 0o600 });
+      await fs.utimes(pending, stat.atime, stat.mtime);
+      // Don't resurrect a session deleted while a restore was in progress.
+      if ((await fs.lstat(file)).ino !== stat.ino) return;
+      await fs.rename(pending, file);
+      this.last = record;
+    } catch {
+      // Keep the confirmation guard for this process even if storage is full.
+      if (await fs.lstat(file).catch(() => null)) this.keepInMemory(record);
+    } finally {
+      await fs.unlink(pending).catch(() => {});
     }
   }
 

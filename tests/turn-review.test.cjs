@@ -51,6 +51,16 @@ async function fixture(t, fileApi = fs, protector = protection) {
   return { root, cache, base, restart, service, file, read, write, start, end };
 }
 
+// A verified batch requires successful native tool receipts. Unattributed changes
+// instead need one exact path per confirmation, just as they do in the dialog.
+function recordWrite(c, name, text) {
+  const meta = { sessionId: c.sessionId, messageId: 'test', runId: 'run' };
+  c.evidence.observe({ ...meta, kind: 'assistant_snapshot', blocks: [
+    { type: 'tool_use', name: 'Write', toolUseId: name, input: { file_path: path.join(c.root, name), content: text } },
+  ] });
+  c.evidence.observe({ ...meta, kind: 'tool_result', toolUseId: name, isError: false });
+}
+
 // Run the real main-process handlers with a fake renderer and a controllable CLI.
 function desktop(f) {
   const main = require('node:fs').readFileSync(path.join(__dirname, '../electron/main.ts'), 'utf8');
@@ -113,9 +123,35 @@ test('主进程在本轮比对完成后才派发退出，后续任务有独立�
   const item = (await h.invoke('review:detail', second)).files[0];
   const diff = await h.invoke('review:diff', second, item.id);
   assert(diff.lines.some(line => line.text === 'v1'));
-  const result = await h.invoke('review:restore', second, [item.id]);
+  await assert.rejects(h.invoke('review:restore', second, [item.id]), /来源未核实/);
+  const result = await h.invoke('review:restore', second, [item.id], 'page');
   assert.deepEqual(result.restored, ['page']);
   assert.equal(await f.read('page'), 'v1');
+  await f.service.archive.prune();
+});
+
+test('主进程只允许批量恢复收到成功回执且内容精确匹配的文件', async t => {
+  const f = await fixture(t);
+  const h = desktop(f);
+  await f.write('old', 'old line');
+  await h.send('1');
+  h.runs[0]({ kind: 'assistant_snapshot', stepIndex: 1, blocks: [
+    { type: 'tool_use', toolUseId: 'edit', name: 'Edit',
+      input: { file_path: f.file('old'), old_string: 'old', new_string: 'new' } },
+  ] });
+  await f.write('old', 'new line');
+  h.runs[0]({ kind: 'tool_result', toolUseId: 'edit', isError: false });
+  await f.write('mine', 'user');
+  h.runs[0]({ kind: 'exit', turnSucceeded: true });
+  await f.service.settle();
+  const id = h.events.at(-1).turnReview.id;
+  const { files } = await h.invoke('review:detail', id);
+  assert.deepEqual(files.filter(e => e.verified).map(e => e.path), ['old']);
+  await assert.rejects(h.invoke('review:restore', id, files.map(f => f.id), 'mine'), /来源未核实/);
+  const result = await h.invoke('review:restore', id, [files.find(e => e.verified).id]);
+  assert.deepEqual(result.restored, ['old']);
+  assert.equal(await f.read('old'), 'old line');
+  assert.equal(await f.read('mine'), 'user');
   await f.service.archive.prune();
 });
 
@@ -162,12 +198,15 @@ test('非 Git 项目按本轮起点恢复，未提交的中文、换行和空文
   const item = files.find(f => f.kind === 'modified');
   const diff = await service.diff(id, item.id);
   assert(diff.lines.some(line => line.kind === 'add' && line.text === 'new'));
-  assert.deepEqual((await service.restore(id, [item.id])).restored, [item.path]);
+  assert.deepEqual((await service.restore(id, [item.id], '中文.txt')).restored, [item.path]);
   assert.equal(await read('中文.txt'), previous);
   await assert.rejects(read('empty'), { code: 'ENOENT' });
   assert.equal((await fs.stat(file('new.bin'))).size, 4);
   const rest = files.filter(f => f.id !== item.id);
-  assert.equal((await service.restore(id, rest.map(f => f.id))).restored.length, 2);
+  await assert.rejects(service.restore(id, rest.map(f => f.id)), /来源未核实/);
+  for (const entry of rest) {
+    assert.deepEqual((await service.restore(id, [entry.id], entry.path)).restored, [entry.path]);
+  }
   assert.deepEqual((await fs.readdir(file(''))).sort(), ['empty', '中文.txt']);
   assert.equal((await read('empty')).length, 0);
   assert((await service.detail(id)).files.every(f => f.state === 'restored'));
@@ -179,10 +218,15 @@ test('确认前磁盘又变化，新增、修改、删除均拒绝覆盖，其�
   const c = await start();
   await write('one', '111'); await write('two', '222');
   await fs.unlink(file('three')); await write('four', '444');
+  for (const [name, text] of [['one', '111'], ['two', '222'], ['four', '444']]) recordWrite(c, name, text);
   const { id } = await end(c);
   const selected = (await service.detail(id)).files;
   for (const p of ['one', 'three', 'four']) await write(p, 'new');
-  const report = await service.restore(id, selected.map(f => f.id));
+  const report = await service.restore(id, selected.filter(f => f.kind !== 'deleted').map(f => f.id));
+  const deleted = selected.find(f => f.kind === 'deleted');
+  const manual = await service.restore(id, [deleted.id], 'three');
+  assert.equal(manual.restored.length, 0);
+  report.failures.push(...manual.failures);
   assert.deepEqual(report.restored, ['two']);
   assert.equal(report.failures.length, 3);
   assert.equal(await read('two'), 'old');
@@ -197,7 +241,7 @@ test('恢复 30 个变更中的两项，不改其他 28 项', async t => {
   const names = Array.from({ length: 30 }, (_, i) => 'src-' + i + '.js');
   for (const name of names) await write(name, 'baseline');
   const c = await start();
-  for (const name of names) await write(name, 'changed');
+  for (const name of names) { await write(name, 'changed'); recordWrite(c, name, 'changed'); }
   const { id, modified } = await end(c);
   assert.equal(modified, 30);
   const selected = (await service.detail(id)).files.filter(f => ['src-2.js', 'src-29.js'].includes(f.path));
@@ -230,7 +274,7 @@ test('同名项目已被替换，原项目中删除的文件也不能写回新�
   await fs.mkdir(f.root);
   const item = (await f.service.detail(id)).files[0];
   assert.equal(item.state, 'blocked');
-  assert.equal((await f.service.restore(id, [item.id])).failures.length, 1);
+  assert.equal((await f.service.restore(id, [item.id], 'gone')).failures.length, 1);
   assert.deepEqual(await fs.readdir(f.root), []);
 });
 
@@ -241,7 +285,7 @@ test('同一工作区运行中拒绝恢复，重叠轮次仅供审阅', async t 
   const b = await f.start();
   const item = (await f.service.detail(id)).files[0];
   assert.equal(item.state, 'blocked');
-  await assert.rejects(f.service.restore(id, [item.id]));
+  await assert.rejects(f.service.restore(id, [item.id], item.path), /正在进行/);
   const c = await f.start({ sessionId: 'other' });
   await f.write('b', 'new');
   for (const cap of [b, c]) {
@@ -281,7 +325,7 @@ test('磁盘不支持硬链接时恢复失败也不会移走原文件', async t 
   await f.write('sample', 'latest');
   const { id } = await f.end(c);
   const item = (await f.service.detail(id)).files[0];
-  const result = await f.service.restore(id, [item.id]);
+  const result = await f.service.restore(id, [item.id], 'sample');
   assert.equal(result.failures.length, 1);
   assert.match(result.failures[0].reason, /ENOTSUP/);
   assert.equal(await f.read('sample'), 'latest');
@@ -300,7 +344,7 @@ test('目标刚被移开时编辑器重新创建文件，保留编辑器版本�
   await f.write('sample', 'old'); const c = await f.start(); await f.write('sample', 'agent');
   const { id } = await f.end(c);
   const item = (await f.service.detail(id)).files[0];
-  const result = await f.service.restore(id, [item.id]);
+  const result = await f.service.restore(id, [item.id], 'sample');
   assert.equal(result.failures.length, 1);
   assert.equal(await f.read('sample'), 'from-editor');
   assert.equal(await fs.readFile(stored, 'utf8'), 'agent');
@@ -321,7 +365,7 @@ test('外部程序沿用打开的句柄写入时保留最后修改的副本并�
   await f.write('sample', 'latest');
   const { id } = await f.end(c);
   const item = (await f.service.detail(id)).files[0];
-  const result = await f.service.restore(id, [item.id]);
+  const result = await f.service.restore(id, [item.id], 'sample');
   assert.equal(result.failures.length, 1);
   assert(result.failures[0].reason.includes(held));
   assert.equal(await fs.readFile(held, 'utf8'), 'late write');
@@ -382,7 +426,7 @@ test('重建被删除的文件及父目录，二进制内容逐字节还原',asy
   const {id}=await f.end(c);
   const item=(await f.service.detail(id)).files[0];
   assert((await f.service.diff(id,item.id)).note);
-  assert.equal((await f.service.restore(id,[item.id])).restored.length,1);
+  assert.equal((await f.service.restore(id,[item.id],'sub/data.bin')).restored.length,1);
   assert((await fs.readFile(f.file('sub/data.bin'))).equals(bytes));
 });
 

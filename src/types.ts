@@ -114,6 +114,7 @@ export interface TurnReviewSummary {
 }
 
 export interface TurnFileChange {
+  verified?: boolean;
   id: string;
   path: string;
   kind: 'added' | 'modified' | 'deleted';
@@ -124,6 +125,8 @@ export interface TurnFileChange {
 }
 
 export interface TurnReviewDetail {
+  backupTarget: string;
+  backupDirs?: string[];
   root: string;
   files: TurnFileChange[];
   warnings: string[];
@@ -142,6 +145,7 @@ export interface TurnDiff {
 }
 
 export interface TurnRestoreReport {
+  backupDirs?: string[];
   restored: string[];
   failures: Array<{ path: string; reason: string }>;
 }
@@ -318,7 +322,7 @@ export type MainWindowAction =
 export interface DesktopAPI {
   getTurnReview: (id: string) => Promise<TurnReviewDetail>;
   getTurnDiff: (id: string, fileId: string) => Promise<TurnDiff>;
-  restoreTurnFiles: (id: string, fileIds: string[]) => Promise<TurnRestoreReport>;
+  restoreTurnFiles: (id: string, fileIds: string[], manualPath?: string) => Promise<TurnRestoreReport>;
   getAppInfo: () => Promise<{
     defaultCwd: string;
     binary: ClaudeBinaryInfo;
