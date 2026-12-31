@@ -5,6 +5,7 @@ node_modules/
 dist/
 dist-electron/
 release/
+.desktop-build/
 
 # Logs & temporary files
 *.log

@@ -73,12 +73,17 @@ npm run build
 npm start
 ```
 
-### 离线打包为 Windows 目录版 (`release/win-unpacked`)
+### Windows 打包
 
-```bash
-npm run build
-npx electron-builder --win --dir --config.electronDist=node_modules/electron/dist --config.win.signAndEditExecutable=false
+```powershell
+# 构建并离线生成 release/win-unpacked
+npm run pack:dir
+
+# 构建目录版、NSIS 安装包和便携版，成品保存在 release
+npm run dist
 ```
+
+请通过上面的 npm 命令打包。直接运行 electron-builder 会绕过临时目录隔离和已有成品检查。
 
 ## 回归测试
 
@@ -91,14 +96,27 @@ npm test
 # 独立检查工作目录扫描、差异、存档和恢复
 npm run test:review
 
-# 构建后，用临时项目验证 Electron 加密快照、审阅界面和恢复结果
-npx electron . --smoke-test --review-smoke
+# 开发版和目录版分别用独立的 Electron 配置验证加密快照、审阅和恢复
+npm run smoke
+npm run smoke:release
 
 # 按上文完成构建和目录打包后，运行全部 180 项
 npm test -- --check-package
+
+# 只测清理、文件保护和发布回滚
+npm run test:cleanup
+
+# 打包后一次运行审阅恢复、桌面回归和清理测试
+npm run test:all
 ```
 
 完整检查还会比对开发构建与 `release/win-unpacked` 的文件内容、启动程序内嵌的 ASAR 校验值，以及打包后 MCP 的 PDF 分页读取。修改源码后请先重新构建和打包，再运行完整检查。
+
+### 临时文件与已有成品
+
+- 上述测试、构建和打包命令各自创建独立的 `ccd-*` 临时目录。子进程退出后，无论成功或失败，脚本都会核验路径、目录身份和本次标记，再逐项清理。不会按名称或日期扫描旧目录，也不会清理正式会话、恢复备份、依赖或共享下载缓存。
+- 构建先写入临时目录。项目下的 `.desktop-build/` 只保存成品的 SHA-256 摘要，供下次核验。内容相同会跳过替换。旧成品没有有效记录且与新产物不同，或目录内多了手工文件时，脚本会中止。请先核对提示路径，保留需要的文件，将有冲突的旧产物移出输出位置后再打包。
+- 遇到链接、备份、持续占用或回滚失败，脚本会报错并打印保留路径。请先检查其中的 `release-backup-*`。强制结束整个进程树或断电可能让清理来不及执行，后续运行不会自动删除上次的目录。
 
 ## 目录结构
 
