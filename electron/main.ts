@@ -7,6 +7,7 @@ import {
   Menu,
   nativeImage,
   Notification,
+  safeStorage,
   screen,
   shell,
   Tray,
@@ -16,6 +17,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { marked } from 'marked';
+import { TurnReviews, type TurnCapture } from './turnReviews';
+import { prepareReviewSmoke } from './turnSmoke';
 import type {
   AppSettings,
   AttachmentItem,
@@ -73,11 +76,19 @@ let activeSessionContext: { sessionId: string; ephemeral: boolean } = {
 const privateRuns = new Map<string, { deleted: boolean }>();
 // The bridge only knows about spawned processes. Track requests still waiting for CLI detection too.
 const pendingLaunches = new Map<string, SendMessageParams>();
+let turnReviews: TurnReviews | undefined;
+let reviewSmoke: Awaited<ReturnType<typeof prepareReviewSmoke>> | undefined;
+const pendingScans = new Map<string, TurnCapture>();
 
 function cancelPendingLaunch(sessionId: string): void {
   const pending = pendingLaunches.get(sessionId);
   if (!pending) return;
   pendingLaunches.delete(sessionId);
+  const scan = pendingScans.get(sessionId);
+  if (scan) {
+    turnReviews?.discard(scan);
+    pendingScans.delete(sessionId);
+  }
   if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
     const event: ClaudeStreamEvent = {
       kind: 'exit', sessionId, messageId: pending.messageId, runId: pending.runId,
@@ -351,8 +362,10 @@ function createMainWindow(): void {
           `);
           const snapshot = await requestFinalSnapshot(mainWindow!);
           result.finalDraftIncluded = snapshot?.some(s => s.draftText === 'smoke-draft-check') === true;
+          if (reviewSmoke) result.reviewRestore = await reviewSmoke.check(mainWindow!);
           console.log('SMOKE_TEST_RESULT=' + JSON.stringify(result));
           const ok =
+            (!reviewSmoke || result.reviewRestore) &&
             result.finalDraftIncluded &&
             result.hasAppShell &&
             result.hasWorkspaceBtn &&
@@ -615,6 +628,13 @@ function registerIpcHandlers(): void {
     });
   };
 
+  handleIpc('review:detail', (_ev, id: string) => turnReviews!.detail(id));
+  handleIpc('review:diff', (_ev, id: string, fileId: string) => turnReviews!.diff(id, fileId));
+  handleIpc('review:restore', (_ev, id: string, fileIds: string[]) => {
+    if (quitPending || isQuitting) throw new Error('正在退出，未执行恢复。');
+    return turnReviews!.restore(id, fileIds);
+  });
+
   handleIpc('app:getInfo', async () => {
     currentSettings = loadSettings();
     const binary = isAutomatedRun
@@ -643,6 +663,7 @@ function registerIpcHandlers(): void {
               },
               {
                 id: 'demo-a1',
+                turnReview: reviewSmoke?.summary,
                 role: 'assistant' as const,
                 createdAt: Date.now() - 418_000,
                 status: 'done' as const,
@@ -699,6 +720,7 @@ function registerIpcHandlers(): void {
           },
         ]
       : loadSessions();
+    if (!isAutomatedRun) turnReviews?.archive.sync(sessions as Session[]);
     return {
       defaultCwd: os.homedir(),
       binary,
@@ -722,6 +744,7 @@ function registerIpcHandlers(): void {
   handleIpc('sessions:save', (_ev, sessions: Session[]) => {
     if (isAutomatedRun || quitPending || isQuitting) return;
     saveSessions(sessions);
+    turnReviews?.archive.sync(sessions);
   });
 
   handleIpc('dialog:pickFolder', async (_ev, defaultPath?: string) => {
@@ -893,6 +916,7 @@ function registerIpcHandlers(): void {
   handleIpc('attachments:cleanupPrivateMedia', (_ev, sessionId?: string) => {
     if (sessionId) {
       cancelPendingLaunch(sessionId);
+      turnReviews?.forgetPrivate(sessionId);
       const active = privateRuns.get(sessionId);
       if (active) active.deleted = true;
       abortClaudeRun(sessionId);
@@ -1105,17 +1129,27 @@ function registerIpcHandlers(): void {
     if (pendingLaunches.has(sessionId)) return { ok: false, error: '本会话已有任务正在启动。' };
     pendingLaunches.set(sessionId, params);
     let binary;
+    let capture: TurnCapture | undefined;
     try {
       binary = await detectClaudeBinaryAsync(currentSettings.claudePath);
+      if (binary.found && turnReviews && pendingLaunches.get(sessionId) === params && !quitPending && !isQuitting) {
+        capture = turnReviews.begin(params);
+        pendingScans.set(sessionId, capture);
+        await turnReviews.capture(capture);
+      }
     } catch (err) {
+      if (capture) turnReviews?.discard(capture);
       if (pendingLaunches.get(sessionId) !== params) return { ok: true };
       pendingLaunches.delete(sessionId);
       throw err;
+    } finally {
+      if (pendingScans.get(sessionId) === capture) pendingScans.delete(sessionId);
     }
     // A cancelled request already received a tagged exit. Never disturb a newer request.
     if (pendingLaunches.get(sessionId) !== params) return { ok: true };
     pendingLaunches.delete(sessionId);
     if (quitPending || isQuitting || !isTrustedIpcSender(_ev)) {
+      if (capture) turnReviews?.discard(capture);
       return { ok: false, error: '窗口正在退出或已切换，未启动任务。' };
     }
     if (!binary.found) {
@@ -1148,13 +1182,25 @@ function registerIpcHandlers(): void {
 
     let latestResultText = '';
     const privateRun = params.ephemeral ? { deleted: false } : undefined;
-    const started = startClaudeRun(
+    const emit = (event: ClaudeStreamEvent) => {
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+        mainWindow.webContents.send('claude:event', event);
+      }
+    };
+    const launch = () => startClaudeRun(
       mergedParams,
       binary.path,
       (event: ClaudeStreamEvent) => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('claude:event', event);
-        }
+        // Hold the tagged exit until the after-snapshot is complete. The renderer
+        // dispatches queued tasks from this event, so they cannot enter this diff.
+        if (event.kind === 'exit' && capture && turnReviews) {
+          void turnReviews.finish(capture).then(
+            summary => emit({ ...event, turnReview: summary }),
+            () => emit({ ...event, turnReview: {
+              id: '', added: 0, modified: 0, deleted: 0, warning: '无法完成本轮文件对比，未建立可恢复快照。',
+            } })
+          );
+        } else emit(event);
 
         if (event.kind === 'result' && event.resultText) {
           latestResultText = event.resultText;
@@ -1207,8 +1253,15 @@ function registerIpcHandlers(): void {
         if (privateRun.deleted) cleanupPrivateMediaPath(sessionId);
       }
     );
-    if (started.ok && privateRun) privateRuns.set(sessionId, privateRun);
-    return started;
+    try {
+      const started = launch();
+      if (!started.ok && capture) turnReviews?.discard(capture);
+      if (started.ok && privateRun) privateRuns.set(sessionId, privateRun);
+      return started;
+    } catch (error) {
+      if (capture) turnReviews?.discard(capture);
+      throw error;
+    }
   });
 
   handleIpc('claude:abort', (_ev, sessionId: string) => {
@@ -1343,8 +1396,14 @@ function createSystemTray(): void {
   }
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   if (!hasSingleInstanceLock) return;
+  turnReviews = new TurnReviews(app.getPath('userData'), safeStorage);
+  if (process.argv.includes('--smoke-test') && process.argv.includes('--review-smoke')) {
+    reviewSmoke = await prepareReviewSmoke(safeStorage);
+    turnReviews = reviewSmoke.reviews;
+  }
+  if (!isAutomatedRun) void turnReviews.archive.prune();
   currentSettings = loadSettings();
   if (!isAutomatedRun) {
     autoPruneOldTempCaptures(3);
@@ -1406,13 +1465,17 @@ async function finishAndQuit(): Promise<void> {
   const win = mainWindow;
   const wasVisible = Boolean(win && !win.isDestroyed() && win.isVisible());
   try {
+    await turnReviews?.settle();
     for (;;) {
       let snapFailure: string | null = null;
       if (win && !win.isDestroyed() && !win.webContents.isLoadingMainFrame()) {
         try {
           win.setEnabled(false);
           const final = await requestFinalSnapshot(win);
-          if (final) saveSessions(final);
+          if (final) {
+            saveSessions(final);
+            turnReviews?.archive.sync(final);
+          }
         } catch (err) {
           snapFailure = err instanceof Error ? err.message : String(err);
         }

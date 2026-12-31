@@ -9,6 +9,9 @@ import type {
 } from '../src/types';
 
 const api: DesktopAPI = {
+  getTurnReview: id => ipcRenderer.invoke('review:detail', id),
+  getTurnDiff: (id, fileId) => ipcRenderer.invoke('review:diff', id, fileId),
+  restoreTurnFiles: (id, fileIds) => ipcRenderer.invoke('review:restore', id, fileIds),
   getAppInfo: () => ipcRenderer.invoke('app:getInfo'),
   detectBinary: (customPath?: string) => ipcRenderer.invoke('claude:detectBinary', customPath),
   saveSettings: (settings: AppSettings) => ipcRenderer.invoke('settings:save', settings),

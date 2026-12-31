@@ -59,6 +59,7 @@ import { applyClaudeEvent } from './utils/streamReducer';
 import { MarkdownView } from './components/MarkdownView';
 import { ThinkingCard } from './components/ThinkingCard';
 import { ToolCallCard } from './components/ToolCallCard';
+import { TurnChanges } from './components/TurnChanges';
 import { Sidebar } from './components/Sidebar';
 import { BrandLogo } from './components/BrandLogo';
 import { SettingsModal } from './components/SettingsModal';
@@ -726,6 +727,8 @@ const MessageItem = React.memo<MessageItemProps>(
               </div>
             </div>
           )}
+
+          {msg.turnReview && <TurnChanges review={msg.turnReview} />}
 
           {showFooter && (
             <div className="msg-footer">
@@ -3227,7 +3230,7 @@ export function App() {
                 type="button"
                 className="workspace-pill"
                 onClick={() => setWorkspaceMenuOpen((v) => !v)}
-                title={`当前工作目录：${activeSession.cwd}\n点击展开常用/收藏目录或切换`}
+                title={`当前工作目录：${activeSession.cwd}\n点击切换或收藏。选择具体项目目录可审阅本轮文件变更，用户主目录不建立快照。`}
               >
                 <FolderOpen size={13} className="workspace-pill-icon" />
                 <span>{getFolderBaseName(activeSession.cwd)}</span>

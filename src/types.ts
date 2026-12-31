@@ -105,7 +105,49 @@ export interface QueuedMessageItem {
   preemptForRunId?: string;
 }
 
+export interface TurnReviewSummary {
+  id: string;
+  added: number;
+  modified: number;
+  deleted: number;
+  warning?: string;
+}
+
+export interface TurnFileChange {
+  id: string;
+  path: string;
+  kind: 'added' | 'modified' | 'deleted';
+  state: 'ready' | 'restored' | 'conflict' | 'blocked';
+  reason?: string;
+  beforeBytes: number | null;
+  afterBytes: number | null;
+}
+
+export interface TurnReviewDetail {
+  root: string;
+  files: TurnFileChange[];
+  warnings: string[];
+}
+
+export interface TurnDiffLine {
+  kind: 'add' | 'remove' | 'same' | 'gap';
+  text: string;
+  oldLine?: number;
+  newLine?: number;
+}
+
+export interface TurnDiff {
+  lines: TurnDiffLine[];
+  note?: string;
+}
+
+export interface TurnRestoreReport {
+  restored: string[];
+  failures: Array<{ path: string; reason: string }>;
+}
+
 export interface ChatMessage {
+  turnReview?: TurnReviewSummary;
   id: string;
   role: 'user' | 'assistant';
   createdAt: number;
@@ -259,6 +301,7 @@ export type ClaudeStreamEvent = (
       sessionId: string;
       messageId: string;
       kind: 'exit';
+      turnReview?: TurnReviewSummary;
       code: number | null;
       aborted: boolean;
       turnSucceeded?: boolean;
@@ -273,6 +316,9 @@ export type MainWindowAction =
   | { kind: 'save_error'; message: string };
 
 export interface DesktopAPI {
+  getTurnReview: (id: string) => Promise<TurnReviewDetail>;
+  getTurnDiff: (id: string, fileId: string) => Promise<TurnDiff>;
+  restoreTurnFiles: (id: string, fileIds: string[]) => Promise<TurnRestoreReport>;
   getAppInfo: () => Promise<{
     defaultCwd: string;
     binary: ClaudeBinaryInfo;

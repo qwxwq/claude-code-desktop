@@ -374,6 +374,7 @@ export function applyClaudeEvent(sessions: Session[], event: ClaudeStreamEvent):
       }
 
       case 'exit': {
+        if (event.turnReview) msg = { ...msg, turnReview: event.turnReview };
         const succeeded = event.turnSucceeded === true;
         const finalizedBlocks = blocks.map((b) => {
           if (b.type === 'thinking') return { ...b, done: true };
